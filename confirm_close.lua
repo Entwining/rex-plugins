@@ -80,6 +80,25 @@ function run(argv) {
 -- A superseded alert could still close its target, so a close key ends it.
 local pending
 
+-- Rex runs an app's actions one at a time (`client.action` in Rex's API
+-- reference), so a close key pressed before the alert for a pane on another
+-- host appears starts milliseconds after that action ends, and would ask again
+-- about a pane just kept or one already closed. Such a press on the same pane
+-- from the same app is dropped; a person's next press takes longer than 0.2
+-- seconds. `os.clock` counts elapsed time in Rex's Lua, not processor time.
+local previous = {}
+
+local function drop_queued(run)
+  return function(ctx)
+    if previous.client_id == ctx.client_id and previous.block_id == ctx.block_id
+      and os.clock() - previous.ended < 0.2 then
+      return
+    end
+    run(ctx)
+    previous = { client_id = ctx.client_id, block_id = ctx.block_id, ended = os.clock() }
+  end
+end
+
 local function running(block_id)
   local info = rex.block.call("com.superlogical.terminal", "process", { block_id = block_id })
   local foreground = info and info.foreground
@@ -167,7 +186,7 @@ end
 rex.action{
   name = "confirm_close",
   title = "Close Pane with Confirmation",
-  run = function(ctx)
+  run = drop_queued(function(ctx)
     if pending and pending:running() then pending:kill() end
     if not ctx.block_id or rex_asks(ctx.block_id) then
       rex.client.queue("client.close")
@@ -185,13 +204,13 @@ rex.action{
     end
     confirm("Pane", { running(ctx.block_id) },
       "block.close", { session_id = ctx.session_id, block_id = ctx.block_id }, app_action)
-  end,
+  end),
 }
 
 rex.action{
   name = "confirm_close_tab",
   title = "Close Tab with Confirmation",
-  run = function(ctx)
+  run = drop_queued(function(ctx)
     if pending and pending:running() then pending:kill() end
     if not ctx.block_id then
       rex.client.queue("client.tab.close")
@@ -215,5 +234,5 @@ rex.action{
     end
     confirm("Tab", programs,
       "session.close_window", { session_id = ctx.session_id, window_id = window_id }, app_action)
-  end,
+  end),
 }

@@ -139,7 +139,9 @@ end
 -- confirmation. For a pane on another host, the focus requests the app sends
 -- on becoming active again then reach the closed target and fail as "The tab
 -- could not be activated", so `app_action` returns a close for the app to
--- make, or nil when focus moved while the alert was open.
+-- make, or nil when focus moved while the alert was open. Callers build it in
+-- an `if`: Rex's Lua can miscompile a function written as an operand of `and`
+-- or `or`, so passing `ctx.server and function() ... end` skipped the call.
 local function confirm(kind, programs, method, params, app_action)
   if #programs > 0 then
     local dialog = assert(rex.exec.start({
@@ -171,15 +173,18 @@ rex.action{
       rex.client.queue("client.close")
       return
     end
-    confirm("Pane", { running(ctx.block_id) },
-      "block.close", { session_id = ctx.session_id, block_id = ctx.block_id },
-      ctx.server and function()
+    local app_action
+    if ctx.server then
+      app_action = function()
         local _, block_id, blocks = focus(ctx.session_id)
         if block_id ~= ctx.block_id then return nil end
         -- Unlike `client.close`, these work while Rex is not yet the active app.
         -- `pane.close` refuses a tab's last pane.
         return blocks > 1 and "pane.close" or "client.tab.close"
-      end)
+      end
+    end
+    confirm("Pane", { running(ctx.block_id) },
+      "block.close", { session_id = ctx.session_id, block_id = ctx.block_id }, app_action)
   end,
 }
 
@@ -204,8 +209,11 @@ rex.action{
         programs[#programs + 1] = running(block.block_id)
       end
     end
+    local app_action
+    if ctx.server then
+      app_action = function() return focus(ctx.session_id) == window_id and "client.tab.close" or nil end
+    end
     confirm("Tab", programs,
-      "session.close_window", { session_id = ctx.session_id, window_id = window_id },
-      ctx.server and function() return focus(ctx.session_id) == window_id and "client.tab.close" or nil end)
+      "session.close_window", { session_id = ctx.session_id, window_id = window_id }, app_action)
   end,
 }

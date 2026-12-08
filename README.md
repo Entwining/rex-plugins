@@ -6,7 +6,7 @@ Plugins for [Rex](https://www.superlogical.com/rex) on macOS. Each plugin is one
 
 ### `confirm_close`
 
-Asks before `⌘W` ends a program that Rex's own confirmation lets close, such as `sleep`, a Git log pager, or an idle coding agent, and leaves the panes Rex asks about to Rex, so each close asks once. Needs Rex 1.0 or later. [Watch the demo](https://github.com/Entwining/rex-plugins/issues/1).
+Asks before `⌘W` ends a program that Rex's own confirmation lets close, such as `sleep`, a Git log pager, or an idle coding agent, and leaves the panes Rex asks about to Rex, so each close asks once. Needs Rex 1.0.1-preview.1 or later. [Watch the demo](https://github.com/Entwining/rex-plugins/issues/1).
 
 ```lua
 rex.bind("cmd+w", "confirm_close")

@@ -154,6 +154,11 @@ local function confirm(kind, programs, method, params, app_action)
       return
     end
   end
+  -- The app sends the Undo Close time limit it keeps (Settings > Interface >
+  -- Undo Close) with its own closes, reading a missing value as 60 and Off as
+  -- 0, so a close by ID sends the same.
+  local limit = rex.exec({ "defaults", "read", "com.superlogical.rex", "Workspace.undoCloseSeconds" })
+  params.undoable_for_secs = tonumber(limit.stdout) or 60
   assert(rex.call(method, params))
 end
 
@@ -167,7 +172,7 @@ rex.action{
       return
     end
     confirm("Pane", { running(ctx.block_id) },
-      "block.close", { session_id = ctx.session_id, block_id = ctx.block_id, undoable = true },
+      "block.close", { session_id = ctx.session_id, block_id = ctx.block_id },
       ctx.server and function()
         local _, block_id, blocks = focus(ctx.session_id)
         if block_id ~= ctx.block_id then return nil end
@@ -200,7 +205,7 @@ rex.action{
       end
     end
     confirm("Tab", programs,
-      "session.close_window", { session_id = ctx.session_id, window_id = window_id, undoable = true },
+      "session.close_window", { session_id = ctx.session_id, window_id = window_id },
       ctx.server and function() return focus(ctx.session_id) == window_id and "client.tab.close" or nil end)
   end,
 }

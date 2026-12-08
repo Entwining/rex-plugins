@@ -1,11 +1,9 @@
--- Puts the selection into the focused pane's input as a Markdown quote, so a
--- reply to an agent shows which passage it answers. Nothing is submitted.
+-- Quotes the selection into the focused pane's input as Markdown, unsubmitted.
 local terminal = "com.superlogical.terminal"
 
--- Rex can't return its selection, and Claude Code and Codex copy theirs only to
--- the pasteboard, so `save` snapshots the pasteboard and `take` waits for a
--- copy, writes the snapshot back, and prints the copied text. NSFileHandle
--- writes UTF-8 whatever the locale, and the server's environment has none.
+-- Rex can't return its selection and Claude Code and Codex copy only to the
+-- pasteboard, so `save` snapshots it, and `take` waits for a copy, restores the
+-- snapshot, and prints the copy. NSFileHandle writes UTF-8; the server sets no locale.
 local pasteboard = [=[
 ObjC.import("AppKit")
 function run(argv) {
@@ -18,8 +16,7 @@ function run(argv) {
       const item = all.objectAtIndex(i), types = item.types, entry = []
       for (let j = 0; j < types.count; j++) {
         const type = types.objectAtIndex(j), data = item.dataForType(type)
-        // A password manager clears what it marks concealed once the change
-        // count shows it still on the pasteboard, which a write-back would hide.
+        // A write-back would stop a password manager clearing a concealed item.
         if (type.js === "org.nspasteboard.ConcealedType") {
           out(JSON.stringify({ count: Number(pb.changeCount) }))
           return
@@ -50,13 +47,12 @@ function run(argv) {
 }
 ]=]
 
--- Kept from the press to the paste that `pane.copy` separates, and used once,
--- since writing back an older snapshot would replace what was copied since.
+-- Held from the press to the paste after `pane.copy`, and used once: an older
+-- snapshot would overwrite later copies.
 local saved
 
--- These keep their own selection while they capture the mouse, copy it on
--- Cmd+C, and ignore Cmd+C without one, while Ctrl+C would interrupt them.
--- Another program could read Cmd+C as something else.
+-- These copy their own mouse selection on Cmd+C and ignore it without one.
+-- Ctrl+C would interrupt them; other programs may read Cmd+C differently.
 local copies_on_cmd_c = { claude = true, codex = true }
 
 local function program(block_id)
@@ -65,8 +61,7 @@ local function program(block_id)
   return process and (process.argv0 or process.name or ""):match("[^/]*$")
 end
 
--- Pi reports mouse events only in fullscreen, where it keeps the mouse
--- selection itself.
+-- Pi tracks the mouse, and keeps its own selection, only in fullscreen.
 local function tracks_mouse(block_id)
   local info = rex.block.call(terminal, "modes", { block_id = block_id })
   for _, mode in ipairs(info and info.modes or {}) do
@@ -79,8 +74,7 @@ local function selection(block_id)
   local snapshot = saved
   saved = nil
   if not snapshot then return "" end
-  -- A selection of Rex's own, such as a Shift-drag one, is already on the
-  -- pasteboard, so `take` returns it at once and waits only for Cmd+C.
+  -- Rex's own selection (Shift-drag) is already copied; only Cmd+C waits.
   local cmd_c = copies_on_cmd_c[program(block_id)]
   if cmd_c then
     assert(rex.block.call(terminal, "input", { block_id = block_id, parts = { { key = "cmd+c" } } }))
@@ -90,11 +84,9 @@ local function selection(block_id)
   return result and result.ok and result.stdout or ""
 end
 
--- Whether the input line has text before the cursor, read from the screen
--- since programs don't report it. The cursor's own cell is dropped because it
--- can show a placeholder's first letter, and so is the prompt mark that Claude
--- Code and Codex put before the input, which Claude Code follows with a
--- no-break space.
+-- Whether the input line has text before the cursor, read from the screen.
+-- Ignores the cursor cell, which can show a placeholder's first letter, and the
+-- `❯`/`›` prompt mark with Claude Code's no-break space after it.
 local function after_text(block_id)
   local screen = rex.block.call(terminal, "format", {
     block_id = block_id,
@@ -114,7 +106,7 @@ local function quote(text)
   while lines[1] == "" do table.remove(lines, 1) end
   while #lines > 0 and lines[#lines] == "" do table.remove(lines) end
   if #lines == 0 then return nil end
-  -- Terminal output keeps the program's margin, which means nothing in a quote.
+  -- Drop the program's left margin.
   local margin
   for _, line in ipairs(lines) do
     local lead = line ~= "" and line:match("^%s*")
@@ -140,19 +132,15 @@ rex.action{
     end
     local lines = quote(selection(ctx.block_id))
     if not lines then
-      -- Fullscreen Pi holds its own selection and the prompt in one process,
-      -- where the Pi extensions package's Alt+Shift+Q quotes it without the
-      -- pasteboard.
+      -- Fullscreen Pi keeps its own selection; the Pi extensions package
+      -- quotes it on Alt+Shift+Q.
       if program(ctx.block_id) == "pi" and tracks_mouse(ctx.block_id) then
         assert(rex.block.call(terminal, "input", { block_id = ctx.block_id, parts = { { key = "alt+shift+q" } } }))
       end
       return
     end
-    -- Enter submits in agent prompts, so the quote brings the blank lines that
-    -- separate it from text already typed and from the reply that follows.
-    -- Claude Code collapses a paste of three or more lines into a placeholder
-    -- that hides the quote while the reply is written, so each line is its own
-    -- paste.
+    -- Enter submits, so blank lines separate the quote from typed text and the
+    -- reply. One paste per line keeps Claude Code from collapsing it.
     local parts = after_text(ctx.block_id) and { { paste = "\n\n" } } or {}
     for _, line in ipairs(lines) do parts[#parts + 1] = { paste = line .. "\n" } end
     parts[#parts + 1] = { paste = "\n" }

@@ -1,9 +1,8 @@
--- Retire this plugin when Rex can ask before closing a pane or tab based on
--- its foreground process, which Rex feedback post 1566867932447772732 requests.
+-- Retire once Rex can confirm closes by foreground process (Rex feedback post
+-- 1566867932447772732).
 local shells = { bash = true, fish = true, sh = true, zsh = true }
 
--- `rex.ui.pick` would ask every app connected to the server, including one on
--- another device, so osascript shows the alert on the Mac that pressed the key.
+-- Not `rex.ui.pick`, which would ask every connected app, other devices too.
 local alert = [=[
 ObjC.import("AppKit")
 ObjC.import("QuartzCore")
@@ -14,12 +13,11 @@ function run(argv) {
   const alert = $.NSAlert.alloc.init
   alert.messageText = "Close " + kind + "?"
   alert.informativeText = message
-  // `rex.icon` is the bundle icon, not the one the user chose.
+  // `rex.icon` is the bundle icon, not the user's choice.
   const choice = $.NSUserDefaults.alloc.initWithSuiteName("com.superlogical.rex").stringForKey("Workspace.appIcon").js
   const art = choice && $.NSBundle.bundleWithURL(rex.bundleURL).imageForResource(choice[0].toUpperCase() + choice.slice(1) + "AppIcon")
   if (art && !art.isNil()) {
-    // The alternate artwork fills its canvas, while macOS icons, the bundle icon
-    // included, keep the body within 824 of 1024 points.
+    // Alternate artwork fills its canvas; macOS icons keep the body in 824/1024.
     const icon = $.NSImage.alloc.initWithSize($.NSMakeSize(1024, 1024))
     icon.lockFocus
     art.drawInRectFromRectOperationFraction($.NSMakeRect(100, 100, 824, 824), $.NSZeroRect, $.NSCompositingOperationSourceOver, 1)
@@ -31,14 +29,13 @@ function run(argv) {
   alert.addButtonWithTitle("Close")
   alert.addButtonWithTitle("Cancel")
   alert.window.animationBehavior = $.NSWindowAnimationBehaviorNone
-  // A newly ordered window shows its first frame opaque even with alphaValue
-  // already 0, so order it off-screen before placing it.
+  // A new window's first frame ignores alphaValue 0, so start off-screen.
   alert.layout
   alert.window.setFrameOrigin($.NSMakePoint(-20000, -20000))
   alert.window.orderFrontRegardless
   alert.window.alphaValue = 0
-  // Window-server bounds start at the top of the primary display, AppKit's at
-  // its bottom. A geometrically centered box looks low, hence 0.3.
+  // Window-server Y counts from the primary display's top, AppKit's from its
+  // bottom. 0.3 because a centered box looks low.
   const size = alert.window.frame.size
   const front = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0)))
     .find(w => w.kCGWindowOwnerPID == rex.processIdentifier && w.kCGWindowLayer == 0)
@@ -54,21 +51,20 @@ function run(argv) {
   // Accessory activation brings the alert in front.
   app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
   app.activateIgnoringOtherApps(true)
-  // Escape has failed to reach the alert after it lost focus, even once it was
-  // clicked again, so losing focus cancels it.
+  // Escape stops reaching the alert once it loses focus, so that cancels it.
   ObjC.registerSubclass({
     name: "ConfirmCloseAlert",
     methods: { "resign:": { types: ["void", ["id"]], implementation: () => app.abortModal } },
   })
   const handler = $.ConfirmCloseAlert.alloc.init
   $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(handler, "resign:", $.NSApplicationDidResignActiveNotification, $())
-  // Keep the fade short, since a click during it already counts as leaving.
+  // Short, since a click during the fade already counts as leaving.
   $.NSAnimationContext.beginGrouping
   $.NSAnimationContext.currentContext.duration = 0.2
   $.NSAnimationContext.currentContext.timingFunction = $.CAMediaTimingFunction.functionWithControlPoints(0.23, 1, 0.32, 1)
   alert.window.animator.alphaValue = 1
   $.NSAnimationContext.endGrouping
-  // Time out to avoid closing based on an old process snapshot.
+  // Time out rather than close on a stale process snapshot.
   app.performSelectorWithObjectAfterDelayInModes("abortModal", $(), 20, $([$.NSModalPanelRunLoopMode]))
   const response = alert.runModal
   $.NSNotificationCenter.defaultCenter.removeObserver(handler)
@@ -80,12 +76,9 @@ function run(argv) {
 -- A superseded alert could still close its target, so a close key ends it.
 local pending
 
--- Rex runs an app's actions one at a time (`client.action` in Rex's API
--- reference), so a close key pressed before the alert for a pane on another
--- host appears starts milliseconds after that action ends, and would ask again
--- about a pane just kept or one already closed. Such a press on the same pane
--- from the same app is dropped; a person's next press takes longer than 0.2
--- seconds. `os.clock` counts elapsed time in Rex's Lua, not processor time.
+-- Rex runs an app's actions one at a time, so a key pressed before a remote
+-- pane's alert appears runs right after that action ends; drop such repeats.
+-- `os.clock` is elapsed time in Rex's Lua.
 local previous = {}
 
 local function drop_queued(run)
@@ -102,21 +95,17 @@ end
 local function running(block_id)
   local info = rex.block.call("com.superlogical.terminal", "process", { block_id = block_id })
   local foreground = info and info.foreground
-  -- A shell running a command, such as `sh -c` around a pipeline, also reports
-  -- itself, so only a login shell, whose argv0 starts with "-", counts as idle.
+  -- `sh -c` also reports as a shell; only a login shell ("-zsh") is idle.
   if info and (info.last_exit or (foreground and shells[foreground.name] and (foreground.argv0 or ""):sub(1, 1) == "-")) then
     return nil
   end
-  -- A failed lookup asks, because a wrong guess ends a running program.
+  -- A failed lookup counts as running.
   return foreground and (foreground.script or foreground.argv0 or foreground.name):match("[^/]+$") or "a program of unknown status"
 end
 
--- Rex's own close asks before ending a program that reports `working` or
--- `blocked` (Program Status Protocol), so such a pane needs no alert. For `done`
--- and `error` it asks only while the user has not seen the result, which the
--- server cannot report, so those records leave the pane to the foreground
--- process check. Remove this if Rex's own confirmation can be turned off,
--- since `working` and `blocked` panes would then close unasked.
+-- Rex asks itself before ending a `working` or `blocked` program; for `done`
+-- and `error` only while the result is unseen, which we can't tell, so those
+-- get our check. Remove if Rex's own confirmation can be turned off.
 local function rex_asks(block_id)
   local status = rex.block.call("com.superlogical.terminal", "program_status", { block_id = block_id })
   for _, record in ipairs(status and status.records or {}) do
@@ -135,7 +124,7 @@ local function warning(programs, target)
       or table.concat(programs, ", ", 1, last - 1) .. (last > 2 and "," or "") .. " and " .. programs[last]
     sentence = names .. " are still running. Closing the " .. target .. " will end them."
   end
-  -- Program names keep their case; only the unknown-status wording starts a sentence.
+  -- Capitalize the unknown-status phrase, not program names.
   return (sentence:gsub("^a program", "A program"))
 end
 
@@ -151,16 +140,11 @@ local function focus(session_id)
   end
 end
 
--- While an action waits for a command, the server keeps handling keys and
--- other actions (`rex.exec` in Rex's Lua reference), so a close key can end
--- the alert. The action closes by ID, which only the client that requested it
--- can undo, so never from the alert's process, and which skips Rex's own
--- confirmation. For a pane on another host, the focus requests the app sends
--- on becoming active again then reach the closed target and fail as "The tab
--- could not be activated", so `app_action` returns a close for the app to
--- make, or nil when focus moved while the alert was open. Callers build it in
--- an `if`: Rex's Lua can miscompile a function written as an operand of `and`
--- or `or`, so passing `ctx.server and function() ... end` skipped the call.
+-- Close by ID from the action: only the requesting client can undo it, and it
+-- skips Rex's own confirmation. For a remote pane the app's refocus would then
+-- fail ("The tab could not be activated"), so `app_action` returns an app
+-- close instead, or nil if focus moved. Build it in an `if`: Rex's Lua can
+-- miscompile `x and function() ... end`.
 local function confirm(kind, programs, method, params, app_action)
   if #programs > 0 then
     local dialog = assert(rex.exec.start({
@@ -175,9 +159,7 @@ local function confirm(kind, programs, method, params, app_action)
       return
     end
   end
-  -- The app sends the Undo Close time limit it keeps (Settings > Interface >
-  -- Undo Close) with its own closes, reading a missing value as 60 and Off as
-  -- 0, so a close by ID sends the same.
+  -- The app's Undo Close limit (Settings > Interface); unset is 60, Off is 0.
   local limit = rex.exec({ "defaults", "read", "com.superlogical.rex", "Workspace.undoCloseSeconds" })
   params.undoable_for_secs = tonumber(limit.stdout) or 60
   assert(rex.call(method, params))
@@ -197,7 +179,7 @@ rex.action{
       app_action = function()
         local _, block_id, blocks = focus(ctx.session_id)
         if block_id ~= ctx.block_id then return nil end
-        -- Unlike `client.close`, these work while Rex is not yet the active app.
+        -- These work before Rex is active again, unlike `client.close`.
         -- `pane.close` refuses a tab's last pane.
         return blocks > 1 and "pane.close" or "client.tab.close"
       end

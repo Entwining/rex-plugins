@@ -28,47 +28,55 @@ function run(argv) {
   }
   alert.addButtonWithTitle("Close")
   alert.addButtonWithTitle("Cancel")
-  alert.window.animationBehavior = $.NSWindowAnimationBehaviorNone
-  // A new window's first frame ignores alphaValue 0, so start off-screen.
   alert.layout
-  alert.window.setFrameOrigin($.NSMakePoint(-20000, -20000))
-  alert.window.orderFrontRegardless
-  alert.window.alphaValue = 0
+  // A panel that takes keys without making Rex inactive: when Rex becomes
+  // active again it refocuses the tab it showed, which fails if the close
+  // removed it ("The tab could not be activated"). It copies the alert
+  // window's look; the style mask has bits past 32, which `|` would drop.
+  const panel = $.NSPanel.alloc.initWithContentRectStyleMaskBackingDefer(alert.window.frame,
+    Number(BigInt(alert.window.styleMask) | BigInt($.NSWindowStyleMaskNonactivatingPanel)), $.NSBackingStoreBuffered, false)
+  panel.titlebarAppearsTransparent = alert.window.titlebarAppearsTransparent
+  panel.titleVisibility = alert.window.titleVisibility
+  panel.opaque = alert.window.isOpaque
+  panel.backgroundColor = alert.window.backgroundColor
+  panel.contentView = alert.window.contentView
+  panel.level = $.NSModalPanelWindowLevel
+  panel.animationBehavior = $.NSWindowAnimationBehaviorNone
+  // A new window's first frame ignores alphaValue 0, so start off-screen.
+  panel.setFrameOrigin($.NSMakePoint(-20000, -20000))
+  panel.orderFrontRegardless
+  panel.alphaValue = 0
   // Window-server Y counts from the primary display's top, AppKit's from its
   // bottom. 0.3 because a centered box looks low.
-  const size = alert.window.frame.size
+  const size = panel.frame.size
   const front = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0)))
     .find(w => w.kCGWindowOwnerPID == rex.processIdentifier && w.kCGWindowLayer == 0)
   if (front) {
     const { X, Y, Width, Height } = front.kCGWindowBounds
-    alert.window.setFrameOrigin($.NSMakePoint(
+    panel.setFrameOrigin($.NSMakePoint(
       X + (Width - size.width) / 2,
       $.NSScreen.screens.firstObject.frame.size.height - Y - (Height - size.height) * 0.3 - size.height,
     ))
   } else {
-    alert.window.center
+    panel.center
   }
-  // Accessory activation brings the alert in front.
   app.setActivationPolicy($.NSApplicationActivationPolicyAccessory)
-  app.activateIgnoringOtherApps(true)
+  panel.makeKeyWindow
   // Escape stops reaching the alert once it loses focus, so that cancels it.
   ObjC.registerSubclass({
     name: "ConfirmCloseAlert",
     methods: { "resign:": { types: ["void", ["id"]], implementation: () => app.abortModal } },
   })
   const handler = $.ConfirmCloseAlert.alloc.init
-  $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(handler, "resign:", $.NSApplicationDidResignActiveNotification, $())
+  $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(handler, "resign:", $.NSWindowDidResignKeyNotification, panel)
   // Short, since a click during the fade already counts as leaving.
   $.NSAnimationContext.beginGrouping
-  $.NSAnimationContext.currentContext.duration = 0.2
+  $.NSAnimationContext.currentContext.duration = 0.1
   $.NSAnimationContext.currentContext.timingFunction = $.CAMediaTimingFunction.functionWithControlPoints(0.23, 1, 0.32, 1)
-  alert.window.animator.alphaValue = 1
+  panel.animator.alphaValue = 1
   $.NSAnimationContext.endGrouping
-  // Time out rather than close on a stale process snapshot.
-  app.performSelectorWithObjectAfterDelayInModes("abortModal", $(), 20, $([$.NSModalPanelRunLoopMode]))
-  const response = alert.runModal
+  const response = app.runModalForWindow(panel)
   $.NSNotificationCenter.defaultCenter.removeObserver(handler)
-  $.NSObject.cancelPreviousPerformRequestsWithTarget(app)
   return response == $.NSAlertFirstButtonReturn ? "close" : "cancel"
 }
 ]=]
@@ -128,40 +136,36 @@ local function warning(programs, target)
   return (sentence:gsub("^a program", "A program"))
 end
 
--- The session's active window, the block focused in it, and its block count.
-local function focus(session_id)
-  local view = assert(rex.call("session.view", { session_id = session_id }))
-  for _, window in ipairs(view.windows) do
-    if window.window_id == view.active_window_id then
-      local blocks = 0
-      for _, layer in ipairs(window.layers) do blocks = blocks + #layer.blocks end
-      return window.window_id, window.focused_block_id, blocks
-    end
-  end
-end
-
 -- Close by ID from the action: only the requesting client can undo it, and it
--- skips Rex's own confirmation. For a remote pane the app's refocus would then
--- fail ("The tab could not be activated"), so `app_action` returns an app
--- close instead, or nil if focus moved. Build it in an `if`: Rex's Lua can
--- miscompile `x and function() ... end`.
-local function confirm(kind, programs, method, params, app_action)
+-- skips Rex's own confirmation, which the app's close can add for a program
+-- that reported `done` or `error`.
+local function confirm(kind, programs, method, params)
   if #programs > 0 then
     local dialog = assert(rex.exec.start({
       "osascript", "-l", "JavaScript", "-e", alert, kind, warning(programs, kind:lower()),
     }))
     pending = dialog
-    local result = assert(dialog:wait())
-    if pending ~= dialog or not result.ok or result.stdout:match("^%s*(.-)%s*$") ~= "close" then return end
-    local action = app_action and app_action()
-    if action then
-      rex.client.queue(action)
-      return
-    end
+    -- Time out rather than close on a stale process snapshot, also when the
+    -- dialog hangs before it shows: Rex then stops it as the action returns,
+    -- and the app's later keys stop waiting behind it.
+    local result = dialog:wait(20)
+    if pending ~= dialog or not (result and result.ok) or result.stdout:match("^%s*(.-)%s*$") ~= "close" then return end
   end
   -- The app's Undo Close limit (Settings > Interface); unset is 60, Off is 0.
   local limit = rex.exec({ "defaults", "read", "com.superlogical.rex", "Workspace.undoCloseSeconds" })
   params.undoable_for_secs = tonumber(limit.stdout) or 60
+  -- Emptied of windows, the session would be destroyed by the app, which
+  -- loses the undo; destroying it while it has a window keeps undo.
+  -- Not when Closing last tab (Settings > Interface) keeps empty sessions.
+  local view = assert(rex.call("session.view", { session_id = params.session_id }))
+  local only = #view.windows == 1 and view.windows[1]
+  local blocks = 0
+  for _, layer in ipairs(only and only.layers or {}) do blocks = blocks + #layer.blocks end
+  if only and (only.window_id == params.window_id
+      or blocks == 1 and only.focused_block_id == params.block_id)
+    and rex.exec({ "defaults", "read", "com.superlogical.rex", "Workspace.lastTabCloseBehavior" }).stdout ~= "keepSession\n" then
+    method, params = "session.destroy", { session_id = params.session_id, undoable_for_secs = params.undoable_for_secs }
+  end
   assert(rex.call(method, params))
 end
 
@@ -174,18 +178,8 @@ rex.action{
       rex.client.queue("client.close")
       return
     end
-    local app_action
-    if ctx.server then
-      app_action = function()
-        local _, block_id, blocks = focus(ctx.session_id)
-        if block_id ~= ctx.block_id then return nil end
-        -- These work before Rex is active again, unlike `client.close`.
-        -- `pane.close` refuses a tab's last pane.
-        return blocks > 1 and "pane.close" or "client.tab.close"
-      end
-    end
     confirm("Pane", { running(ctx.block_id) },
-      "block.close", { session_id = ctx.session_id, block_id = ctx.block_id }, app_action)
+      "block.close", { session_id = ctx.session_id, block_id = ctx.block_id })
   end),
 }
 
@@ -198,9 +192,14 @@ rex.action{
       rex.client.queue("client.tab.close")
       return
     end
-    local window_id = assert(rex.call("session.describe_block", { session_id = ctx.session_id, block_id = ctx.block_id })).block.window_id
+    local blocks = assert(rex.call("session.list_blocks", { session_id = ctx.session_id })).blocks
+    local window_id
+    for _, block in ipairs(blocks) do
+      if block.block_id == ctx.block_id then window_id = block.window_id end
+    end
+    assert(window_id)
     local programs = {}
-    for _, block in ipairs(assert(rex.call("session.list_blocks", { session_id = ctx.session_id })).blocks) do
+    for _, block in ipairs(blocks) do
       if block.window_id == window_id then
         -- Rex then asks once for the whole tab.
         if rex_asks(block.block_id) then
@@ -210,11 +209,7 @@ rex.action{
         programs[#programs + 1] = running(block.block_id)
       end
     end
-    local app_action
-    if ctx.server then
-      app_action = function() return focus(ctx.session_id) == window_id and "client.tab.close" or nil end
-    end
     confirm("Tab", programs,
-      "session.close_window", { session_id = ctx.session_id, window_id = window_id }, app_action)
+      "session.close_window", { session_id = ctx.session_id, window_id = window_id })
   end),
 }

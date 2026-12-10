@@ -46,16 +46,35 @@ function run(argv) {
   panel.setFrameOrigin($.NSMakePoint(-20000, -20000))
   panel.orderFrontRegardless
   panel.alphaValue = 0
-  // Window-server Y counts from the primary display's top, AppKit's from its
-  // bottom. 0.3 because a centered box looks low.
   const size = panel.frame.size
-  const front = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0)))
-    .find(w => w.kCGWindowOwnerPID == rex.processIdentifier && w.kCGWindowLayer == 0)
+  const windows = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo($.kCGWindowListOptionOnScreenOnly, 0)))
+    .filter(w => w.kCGWindowOwnerPID == rex.processIdentifier && w.kCGWindowLayer == 0)
+  // Rex can keep an untitled window in front of the one it shows, offset from
+  // it. Titles need Screen Recording permission; without it, take the first.
+  const front = windows.find(w => w.kCGWindowName) || windows[0]
   if (front) {
     const { X, Y, Width, Height } = front.kCGWindowBounds
+    const screens = $.NSScreen.screens.js
+    // Window-server Y counts from the primary display's top, AppKit's from its
+    // bottom.
+    const bounds = $.NSMakeRect(X, screens[0].frame.size.height - Y - Height, Width, Height)
+    // The window may be the offset one or partly off-screen, so keep the alert
+    // inside the screen showing most of it.
+    let visible, largest = -1
+    for (const screen of screens) {
+      const part = $.NSIntersectionRect(screen.visibleFrame, bounds).size
+      const area = part.width * part.height
+      if (area > largest) {
+        largest = area
+        visible = screen.visibleFrame
+      }
+    }
+    // 0.3 because a centered box looks low.
+    const x = X + (Width - size.width) / 2
+    const y = bounds.origin.y + Height - (Height - size.height) * 0.3 - size.height
     panel.setFrameOrigin($.NSMakePoint(
-      X + (Width - size.width) / 2,
-      $.NSScreen.screens.firstObject.frame.size.height - Y - (Height - size.height) * 0.3 - size.height,
+      Math.min(Math.max(x, visible.origin.x), visible.origin.x + visible.size.width - size.width),
+      Math.min(Math.max(y, visible.origin.y), visible.origin.y + visible.size.height - size.height),
     ))
   } else {
     panel.center

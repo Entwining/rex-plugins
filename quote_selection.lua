@@ -84,18 +84,34 @@ local function selection(block_id)
   return result and result.ok and result.stdout or ""
 end
 
--- Whether the input line has text before the cursor, read from the screen.
--- Ignores the cursor cell, which can show a placeholder's first letter, and the
--- `❯`/`›` prompt mark with Claude Code's no-break space after it.
-local function after_text(block_id)
-  local screen = rex.block.call(terminal, "format", {
-    block_id = block_id,
-    area = { from = { tag = "active", x = 0, y = 0 }, to = "cursor" },
-  })
-  local line = (screen and screen.content or ""):match("[^\n]*$")
-  line = line:gsub("[%z\1-\127\194-\244][\128-\191]*$", "")
-  line = line:gsub("\194\160", " "):gsub("^%s*❯", ""):gsub("^%s*›", "")
-  return line:find("%S") ~= nil
+-- The newlines that leave a blank line between typed text and the quote, read
+-- from the screen: two after text on the cursor's row, one when the cursor is
+-- on a new line below text. Ignores the cursor cell, which can show a
+-- placeholder's first letter, the `❯`/`›` prompt mark with Claude Code's
+-- no-break space after it, and Starship's `∙` continuation mark. Typed text is
+-- not above a `❯`/`›` mark, which starts the input, nor in the input box's top
+-- border, which can carry Pi's working status or Claude Code's scroll count.
+-- The area leaves the cursor cell out when nothing was drawn in it, as at
+-- Codex's end of input.
+local function separator(block_id)
+  local function read(from)
+    local screen = rex.block.call(terminal, "format", { block_id = block_id, area = { from = from, to = "cursor" } })
+    return screen and screen.content or ""
+  end
+  local function has_text(line)
+    line = line:gsub("\194\160", " "):gsub("^%s*❯", ""):gsub("^%s*›", ""):gsub("^%s*∙", "")
+    return line:find("%S") ~= nil
+  end
+  local screen = read({ tag = "active", x = 0, y = 0 })
+  local line = screen:match("[^\n]*$")
+  local above = #line < #screen and screen:sub(1, -#line - 2):match("[^\n]*$") or nil
+  local cell = read("cursor")
+  if line:sub(-#cell) == cell then line = line:sub(1, -#cell - 1) end
+  if has_text(line) then return "\n\n" end
+  if not above or line:find("^%s*❯") or line:find("^%s*›") or above:find("^%s*─") or not has_text(above) then
+    return ""
+  end
+  return "\n"
 end
 
 local function quote(text)
@@ -141,7 +157,8 @@ rex.action{
     end
     -- Enter submits, so blank lines separate the quote from typed text and the
     -- reply. One paste per line keeps Claude Code from collapsing it.
-    local parts = after_text(ctx.block_id) and { { paste = "\n\n" } } or {}
+    local before = separator(ctx.block_id)
+    local parts = before ~= "" and { { paste = before } } or {}
     for _, line in ipairs(lines) do parts[#parts + 1] = { paste = line .. "\n" } end
     parts[#parts + 1] = { paste = "\n" }
     assert(rex.block.call(terminal, "input", { block_id = ctx.block_id, parts = parts }))

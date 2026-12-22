@@ -156,10 +156,19 @@ rex.action{
       return
     end
     -- Enter submits, so blank lines separate the quote from typed text and the
-    -- reply. One paste per line keeps Claude Code from collapsing it.
+    -- reply. One paste per line keeps Claude Code from collapsing it. Claude Code
+    -- also inserts a paste ending in an image file name after the pastes that
+    -- follow it, so a line is split at its last dot. The newline is a paste of its
+    -- own because Codex adds a blank line after text and a newline pasted together
+    -- onto a `> ` line.
     local before = separator(ctx.block_id)
     local parts = before ~= "" and { { paste = before } } or {}
-    for _, line in ipairs(lines) do parts[#parts + 1] = { paste = line .. "\n" } end
+    for _, line in ipairs(lines) do
+      local head, tail = line:match("^(.*%.)(.+)")
+      if head then parts[#parts + 1] = { paste = head } end
+      parts[#parts + 1] = { paste = tail or line }
+      parts[#parts + 1] = { paste = "\n" }
+    end
     parts[#parts + 1] = { paste = "\n" }
     assert(rex.block.call(terminal, "input", { block_id = ctx.block_id, parts = parts }))
   end,

@@ -114,13 +114,18 @@ local function drop_queued(run)
       and os.clock() - previous.ended < 0.2 then
       return
     end
+    if pending and pending:running() then pending:kill() end
     run(ctx)
     previous = { client_id = ctx.client_id, block_id = ctx.block_id, ended = os.clock() }
   end
 end
 
+local function process(block_id)
+  return rex.block.call("com.superlogical.terminal", "process", { block_id = block_id })
+end
+
 local function running(block_id)
-  local info = rex.block.call("com.superlogical.terminal", "process", { block_id = block_id })
+  local info = process(block_id)
   local foreground = info and info.foreground
   -- `sh -c` also reports as a shell; only a login shell ("-zsh") is idle.
   if info and (info.last_exit or (foreground and shells[foreground.name] and (foreground.argv0 or ""):sub(1, 1) == "-")) then
@@ -132,7 +137,7 @@ end
 
 -- Rex asks itself before ending a `working` or `blocked` program; for `done`
 -- and `error` only while the result is unseen, which we can't tell, so those
--- get our check. Remove if Rex's own confirmation can be turned off.
+-- get our check. Confirm before closing (Settings > Interface) can change this.
 local function rex_asks(block_id)
   local status = rex.block.call("com.superlogical.terminal", "program_status", { block_id = block_id })
   for _, record in ipairs(status and status.records or {}) do
@@ -155,10 +160,69 @@ local function warning(programs, target)
   return (sentence:gsub("^a program", "A program"))
 end
 
+local function setting(key)
+  return (rex.exec({ "defaults", "read", "com.superlogical.rex", "Workspace." .. key }).stdout:gsub("%s+$", ""))
+end
+
+-- The live detached blocks, such as agents' workers, that would be all the
+-- session has left after `target` closes, or nil if tabs remain.
+local function left_behind(target, block_ids)
+  local detached, tabs_remain = {}, false
+  for _, block in ipairs(assert(rex.call("session.list_blocks", { session_id = target.session_id })).blocks) do
+    if not block.window_id then
+      detached[#detached + 1] = block.block_id
+    elseif block.window_id == target.window_id then
+      assert(block_ids[block.block_id], "a pane joined the tab while asking")
+    elseif block.block_id ~= target.block_id then
+      tabs_remain = true
+    end
+  end
+  if tabs_remain then return nil end
+  local live = {}
+  for _, block_id in ipairs(detached) do
+    local info = process(block_id)
+    -- An idle shell counts as live: jobs may run behind its prompt.
+    if not (info and info.last_exit) then live[#live + 1] = block_id end
+  end
+  return live
+end
+
+-- The programs to ask about before closing `target`, or nil to let Rex ask,
+-- which it does once for a whole tab.
+local function programs_in(target, block_ids)
+  local programs, ask_here = {}, false
+  for _, block_id in ipairs(block_ids) do
+    if not ask_here and rex_asks(block_id) then
+      -- Rex's own close would end these with the session.
+      ask_here = #(left_behind(target, block_ids) or {}) > 0
+      if not ask_here then return nil end
+    end
+    programs[#programs + 1] = running(block_id)
+  end
+  return programs
+end
+
+-- A detached block can only be placed beside another, so its tab starts with a
+-- shell.
+local function show_in_tab(session_id, block_id)
+  local shell = assert(rex.call("session.new_window", {
+    session_id = session_id,
+    focus = false,
+    layout = { block = { flavor = "com.superlogical.terminal.shell" } },
+  })).block_ids[1]
+  assert(rex.call("session.move_block", { session_id = session_id, block_id = block_id, anchor_block_id = shell }))
+  assert(rex.call("block.close", { session_id = session_id, block_id = shell }))
+end
+
 -- Close by ID from the action: only the requesting client can undo it, and it
 -- skips Rex's own confirmation, which the app's close can add for a program
 -- that reported `done` or `error`.
-local function confirm(kind, programs, method, params)
+local function confirm(kind, app_close, method, target, block_ids)
+  local programs = programs_in(target, block_ids)
+  if not programs then
+    rex.client.queue(app_close)
+    return
+  end
   if #programs > 0 then
     local dialog = assert(rex.exec.start({
       "osascript", "-l", "JavaScript", "-e", alert, kind, warning(programs, kind:lower()),
@@ -170,35 +234,30 @@ local function confirm(kind, programs, method, params)
     local result = dialog:wait(20)
     if pending ~= dialog or not (result and result.ok) or result.stdout:match("^%s*(.-)%s*$") ~= "close" then return end
   end
-  -- The app's Undo Close limit (Settings > Interface); unset is 60, Off is 0.
-  local limit = rex.exec({ "defaults", "read", "com.superlogical.rex", "Workspace.undoCloseSeconds" })
-  params.undoable_for_secs = tonumber(limit.stdout) or 60
-  -- Emptied of windows, the session would be destroyed by the app, which
-  -- loses the undo; destroying it while it has a window keeps undo.
-  -- Not when Closing last tab (Settings > Interface) keeps empty sessions.
-  local view = assert(rex.call("session.view", { session_id = params.session_id }))
-  local only = #view.windows == 1 and view.windows[1]
-  local blocks = 0
-  for _, layer in ipairs(only and only.layers or {}) do blocks = blocks + #layer.blocks end
-  if only and (only.window_id == params.window_id
-      or blocks == 1 and only.focused_block_id == params.block_id)
-    and rex.exec({ "defaults", "read", "com.superlogical.rex", "Workspace.lastTabCloseBehavior" }).stdout ~= "keepSession\n" then
-    method, params = "session.destroy", { session_id = params.session_id, undoable_for_secs = params.undoable_for_secs }
+  -- The app destroys an emptied session it shows, detached blocks included,
+  -- unless Closing last tab (Settings > Interface) keeps it. So live ones come
+  -- back into view before the close, and without any, destroying the session
+  -- while it has a tab keeps the undo that the app's destroy loses.
+  local live = left_behind(target, block_ids)
+  for _, block_id in ipairs(live or {}) do show_in_tab(target.session_id, block_id) end
+  if live and #live == 0 and setting("lastTabCloseBehavior") ~= "keepSession" then
+    method, target = "session.destroy", { session_id = target.session_id }
   end
-  assert(rex.call(method, params))
+  -- The app's Undo Close limit (Settings > Interface); unset is 60, Off is 0.
+  target.undoable_for_secs = tonumber(setting("undoCloseSeconds")) or 60
+  assert(rex.call(method, target))
 end
 
 rex.action{
   name = "confirm_close",
   title = "Close Pane with Confirmation",
   run = drop_queued(function(ctx)
-    if pending and pending:running() then pending:kill() end
-    if not ctx.block_id or rex_asks(ctx.block_id) then
+    if not ctx.block_id then
       rex.client.queue("client.close")
       return
     end
-    confirm("Pane", { running(ctx.block_id) },
-      "block.close", { session_id = ctx.session_id, block_id = ctx.block_id })
+    confirm("Pane", "client.close", "block.close",
+      { session_id = ctx.session_id, block_id = ctx.block_id }, { ctx.block_id })
   end),
 }
 
@@ -206,7 +265,6 @@ rex.action{
   name = "confirm_close_tab",
   title = "Close Tab with Confirmation",
   run = drop_queued(function(ctx)
-    if pending and pending:running() then pending:kill() end
     if not ctx.block_id then
       rex.client.queue("client.tab.close")
       return
@@ -217,18 +275,14 @@ rex.action{
       if block.block_id == ctx.block_id then window_id = block.window_id end
     end
     assert(window_id)
-    local programs = {}
+    local block_ids = {}
     for _, block in ipairs(blocks) do
       if block.window_id == window_id then
-        -- Rex then asks once for the whole tab.
-        if rex_asks(block.block_id) then
-          rex.client.queue("client.tab.close")
-          return
-        end
-        programs[#programs + 1] = running(block.block_id)
+        block_ids[#block_ids + 1] = block.block_id
+        block_ids[block.block_id] = true
       end
     end
-    confirm("Tab", programs,
-      "session.close_window", { session_id = ctx.session_id, window_id = window_id })
+    confirm("Tab", "client.tab.close", "session.close_window",
+      { session_id = ctx.session_id, window_id = window_id }, block_ids)
   end),
 }

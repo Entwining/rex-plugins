@@ -17,6 +17,7 @@ A change to its close flow keeps all of these, and the app check covers each:
 - Panes on another Mac close the same way.
 - The app shows no error. A rare race is tolerable; an error on a path that repeats is not.
 - It closes only what the key was pressed on, even if focus or layout changes while the dialog is open.
+- Programs in the session's detached blocks outlive its last pane or tab and come back into view. The app destroys a session it shows once that has no tabs, so a test server without the app does not show such a loss.
 - The dialog follows the key without a noticeable delay; time it when changing what runs before it appears.
 - Return closes, Escape cancels, and leaving the dialog cancels it. A dialog that hangs does not hold up later keys.
 - It follows Rex's Undo Close time limit and the Keep session choice of Closing last tab.

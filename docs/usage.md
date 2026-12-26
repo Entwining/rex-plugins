@@ -1,0 +1,112 @@
+# Usage
+
+After [loading the plugin](../README.md#usage), press ⇧⌘P in a local session and choose **Show Agent Usage**. Start with your existing CLI logins. Opening the panel can contact those providers.
+
+## Read a quota
+
+Use ↑ and ↓ to select an account. ↑ from the first account wraps to the last. Click a row or press → or Enter for its limits, reset times and balances. Scroll or use Page Up and Page Down to move through long lists and details. Esc returns to the list or closes it. Times use the panel Mac’s time zone.
+
+Check both the account limit and any limit for the model you want. For example, Claude can have weekly quota left while Fable has reached its own weekly limit.
+
+When accounts use other periods, such as a month, **Remaining** pairs each percentage with its period. A dash means the reading is missing or the window ended. A measured zero stays at 0%. **Updated** shows the age of the oldest reading on that line.
+
+The footer shows when the lowest remaining percentage resets, among windows with a known reset time. **Usage restricted** means Codex has blocked ordinary usage, even if a window has quota left. Codex groups banked resets by expiry. **Expiry unknown** means the total includes resets without details. **Next expiry** applies to the earliest reset in an imported total.
+
+## Refresh
+
+**Refresh all** (R) checks every account on every configured Mac. Selecting a host or opening an account changes what you see. The next check is available ten seconds after the last one finishes. Check **Updated** to see when the quota was measured.
+
+Each Mac caches Codex, Claude and Copilot results for five minutes and Antigravity and direct API results for fifteen. Rate limits and other failures use the same interval. After a timeout or connection failure, try again in one minute.
+
+**Cached** means Usage reused a previous check. **Last known** marks an older sample after a failed check or an expired OpenUsage snapshot.
+
+## Automatic discovery
+
+Usage looks for installed commands and checks supported app bundles. **Desktop · No CLI** means Usage found the app but needs a supported command to read its quota. A bundled command can use a different login from the app window. Usage keeps distinct logins separate and leaves unknown accounts and plans blank.
+
+- Codex reports its account and rate limits through `codex app-server`. After switching workspaces with the same email, check **Updated**. Codex may report the same user and workspace name until the next rate limit check.
+- Claude Code 2.1.328 and later in the 2.1 series can supply a [structured report for the built-in `/usage` command](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusagereport). Usage checks the CLI version and subscription login first. A status line is optional.
+- Antigravity reports its login through `agy login --status` and [model quotas through `agy usage --json`](https://antigravity.google/docs/cli/commands/usage/). The plan stays blank if the CLI omits it.
+- GitHub Copilot uses the installed `copilot` CLI’s account and quota methods. The short GH label distinguishes logins without showing the full username.
+- Grok and compatible Grok Build aliases use the CLI’s plan report with an existing agent service. Older Grok builds can report billing over ACP. Session token counts do not measure the remaining subscription.
+- Muse Code reports allowances through `muse usage --json`. MiniMax reports plan windows through `mmx quota show --output json`. A cash balance alone does not tell you how much of a MiniMax plan remains.
+- Legacy Cursor and Devin CLIs can report a login without a quota. For those accounts, [choose a direct API](#direct-apis) or use a saved reading.
+
+## Other Macs and account names
+
+Add optional settings after `local usage = require("rex-plugins.usage")` in `init.lua`, then run `rex config reload`. Use `require("usage")` for a single-file install.
+
+Set `usage.peers` to the other Macs you trust, using their exact names from `rex hosts`. List each once. If you sync `init.lua`, leave the current Mac out of its own list.
+
+```lua
+usage.peers = { "Mac Mini", "Studio" }
+```
+
+Keep a Rex session open on each peer. Only the Mac showing the panel needs the plugin. It sends the collector to each peer, which runs it with Python and returns masked accounts, comparison hashes, plans and readings. A name alone uses automatic discovery on that Mac. Local API choices, exclusions and file paths stay local.
+
+Use **All hosts** to compare accounts and Tab to see what each Mac reported. Two Macs signed into different Codex accounts get separate rows. Two Macs reporting the same Claude login and organization share one row marked **Shared**. Its newest active weekly reading can come from one Mac and its Fable reading from another. Details identify the source of each reading.
+
+Usage combines readings across Macs only when the provider, email and account or organization ID match. Different organizations stay separate even with the same email. Antigravity and saved files stay separate on each Mac.
+
+To name an account, copy the agent name and masked email from details. An alias applies to every matching row across all Macs, even when two accounts have the same masked email. Labels never determine whether accounts share a quota.
+
+`device` labels the local Mac. If Antigravity omits the plan, `agy` supplies a label for that Mac. Check it after switching logins.
+
+```lua
+usage.device = "Laptop"
+usage.aliases = { ["Codex:git••42@blame.example"] = "Personal" }
+usage.agy = "Pro"
+```
+
+## Choose sources
+
+By default Usage looks for `codex`, `claude`, `agy`, `copilot`, `grok`, `cursor`, `devin`, `muse` and `mmx`. An empty `sources = {}` keeps those defaults.
+
+Set a source to `true` to include it or `false` to skip it. Set `auto = false` to run only the sources you enable. In this example the local Mac adds OpenCode Go and skips Claude Code. Mac Mini uses automatic discovery and Studio checks only Codex.
+
+```lua
+usage.sources = { go = true, claude = false }
+usage.peers = {
+  "Mac Mini",
+  { name = "Studio", sources = { auto = false, codex = true } },
+}
+```
+
+Use `sources = { auto = false }` to read only the files in `snapshots`. A peer can set `sources`, `snapshots`, `claudeFile` and `agy` alongside its `name`. If a Mac shows **Invalid sources**, check the spelling of every source on that Mac, including disabled ones.
+
+### Direct APIs
+
+With discovery on, selecting `cursor-api`, `devin-api`, `minimax` or `minimax-cn` replaces the corresponding automatic CLI check. Include the CLI name explicitly to run both, as in `{ ["cursor-api"] = true, cursor = true }`.
+
+Direct API queries require curl 8.3 or later. Enable a source only if the Rex server on that Mac already has a credential for the listed service and region. Usage sends it to that service, even if your agent uses a proxy. Keep credentials out of `init.lua` and peer settings. Usage does not import browser sessions or search for keys in other apps. A service can change or retire a private endpoint.
+
+| Source | Plan or account | Environment on the Mac running the query |
+| --- | --- | --- |
+| `go` | [OpenCode Go](https://opencode.ai/docs/console/go/#usage) | `OPENCODE_GO_API_KEY` |
+| `zai` | Z.ai Coding Plan | `Z_AI_API_KEY` |
+| `glm` | BigModel GLM Coding Plan in China | `ZHIPU_API_KEY` |
+| `kimi` | Kimi Code on api.kimi.com | `KIMI_CODE_API_KEY` |
+| `minimax` or `minimax-cn` | MiniMax plan on api.minimax.io or api.minimax.cn | `MINIMAX_API_KEY` or `MINIMAX_CN_API_KEY` respectively |
+| `mistral` | Mistral Vibe monthly budget | `MISTRAL_API_KEY` |
+| `ollama` | Ollama Cloud included and purchased credits or legacy limits | `OLLAMA_API_KEY` |
+| `cursor-api` | Cursor individual plan on api2.cursor.sh | `CURSOR_ACCESS_TOKEN` |
+| `devin-api` | Devin daily and weekly quotas on app.devin.ai | `DEVIN_BEARER_TOKEN` and `DEVIN_ORGANIZATION` (an `org_` ID) |
+
+API readings stay separate across Macs. A matching plan or CLI login alone cannot prove that an API key belongs to that account.
+
+### Saved readings
+
+If you already use a tracker, you can include its last readings.
+
+```lua
+usage.sources = { openusage = true }
+usage.snapshots = { "~/codexbar.json", "~/magpie.json" }
+```
+
+Usage looks for `openusage` on PATH and in OpenUsage in either Applications folder. Only a helper advertising `openusage.limits.v2` qualifies. Refresh those accounts in OpenUsage. Short `OU` labels distinguish them from CLI accounts. OpenUsage calls its `cursor` provider [Grok Build](https://github.com/robinebers/openusage/blob/cfe5f9439bffc8ebfc9b0bbac7e840c7c1b39438/Sources/OpenUsage/Models/Account.swift#L27-L34).
+
+Refresh rereads saved CodexBar usage and Magpie quota JSON files without running either app. Usage skips readings forwarded by another Magpie host and percentages inferred after a reset. A current CLI reading takes precedence for a matching account and window. When identity is uncertain, the panel keeps separate rows.
+
+If Claude Code is missing or the check fails, Usage looks for `~/.cache/claude-statusline/rate-limits.json`. It skips that fallback when Claude Code reports a sign-out, an account change during the check or a login without a subscription.
+
+To use a file alone, set `claudeFile` to its path and keep `claude` enabled. Each window, such as `five_hour` or `seven_day`, takes `used_percentage`, `observed_at` and `resets_at` with times in Unix seconds. File readings can belong to a previous login and appear with **Account unknown**.

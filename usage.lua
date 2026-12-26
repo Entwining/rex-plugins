@@ -3,6 +3,60 @@ local flavor = "org.entwining.usage"
 if not rex.block_type then
   local settings = {}
   rex.plugin{ name = "usage", module = ... }
+
+  -- Check the original Lua keys before JSON can drop or stringify them.
+  local function list(values, path)
+    assert(type(values)=="table", path.." must be a table")
+    local count = 0
+    for _ in pairs(values) do
+      count = count+1
+      assert(values[count]~=nil, path.." must be a list without gaps or named fields")
+    end
+  end
+
+  local function check(host, path)
+    for key, value in pairs(host) do
+      if key=="sources" or (host==settings and key=="aliases") then
+        local kind = key=="sources" and "boolean" or "string"
+        assert(type(value)=="table", path.."."..key.." must be a table")
+        for name, entry in pairs(value) do
+          assert(type(name)=="string" and type(entry)==kind,
+            path.."."..key.." must map names to "..kind.." values")
+        end
+      elseif key=="snapshots" then
+        list(value, path..".snapshots")
+        for _, entry in ipairs(value) do
+          assert(type(entry)=="string", path..".snapshots must list strings")
+        end
+      elseif key=="agy" or key=="claudeFile" or (host==settings and key=="device") then
+        assert(type(value)=="string", path.."."..key.." must be a string")
+      elseif host==settings then
+        assert(key=="peers", path.." has an unknown setting")
+      else
+        assert(key=="name", path.." has an unknown peer setting")
+      end
+    end
+  end
+
+  local function validate()
+    check(settings, "usage")
+    if settings.peers==nil then return end
+    list(settings.peers, "usage.peers")
+    local seen = {}
+    for i, peer in ipairs(settings.peers) do
+      local path = "usage.peers["..i.."]"
+      local name = peer
+      if type(peer)=="table" then
+        check(peer, path)
+        name = peer.name
+      end
+      assert(type(name)=="string" and name:find("%S") and not name:find("[%c:/]"),
+        path.." needs a host label from rex hosts")
+      assert(not seen[name], path.." repeats a host")
+      seen[name] = true
+    end
+  end
+
   local function target(view, block_id)
     for _, window in ipairs(view.windows) do
       if not block_id and window.window_id == view.active_window_id then return window end
@@ -30,6 +84,7 @@ if not rex.block_type then
           end
         end
       end
+      validate()
       local size = ctx.block_id and rex.block.call("com.superlogical.terminal", "size", { block_id = ctx.block_id })
       local w = math.min(0.96, 88 / (size and size.columns or 120))
       local h = math.min(0.96, 21 / (size and size.rows or 32))
@@ -45,233 +100,1088 @@ if not rex.block_type then
   return settings
 end
 
--- Only masked identities, comparison keys and meter readings leave a host.
 local collect = [=[
-import datetime, fcntl, hashlib, json, os, pathlib, re, shutil, subprocess, sys, time
+import datetime, fcntl, hashlib, json, math, os, pathlib, re, shutil, signal, subprocess, sys, tempfile, threading, time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 home = pathlib.Path.home()
-config = json.loads(sys.argv[1])
+config = json.loads(sys.argv[1]) or {}
 now = int(time.time())
-errors = (KeyError, IndexError, AttributeError, TypeError, ValueError, OSError, subprocess.SubprocessError)
+deadline = time.monotonic()+12  # The peer's rex.exec.session allows 14 seconds.
+errors = (KeyError, IndexError, AttributeError, TypeError, ValueError, OverflowError,
+          OSError, subprocess.SubprocessError, RecursionError)
 
 def stamp(value):
-    if isinstance(value, str) and value:
+    if not value:
+        return 0
+    if isinstance(value, str) and not value.lstrip("-").isdigit():
         value = re.sub(r"\.\d+", "", value).upper()
-        return int(datetime.datetime.fromisoformat(value.replace("Z","+00:00")).timestamp())
-    return int(value or 0)
+        date = datetime.datetime.fromisoformat(value.replace("Z","+00:00"))
+        value = date.timestamp() if date.year>=1970 else 0
+    if isinstance(value, bool) or int(value) >= 253402300800:
+        raise ValueError()
+    return max(0,int(value))
 
-def account(provider, email="", scope="", plan=""):
-    name, _, domain = (email or "").partition("@")
+def number(value):
+    return type(value) in (float,int) and math.isfinite(value)
+
+def label(value, fallback=""):
+    if isinstance(value,str) and re.fullmatch(r"[\w .+&()/:-]{1,60}",value) and not re.search(r"[\w-]{24}",value):
+        return value.strip() or fallback
+    return fallback
+
+def digest(*values):
+    return hashlib.sha256(json.dumps(values,sort_keys=True).encode()).hexdigest()
+
+def account(provider, email="", scope="", plan="", *, warning=None):
+    if not isinstance(email,str) or not re.fullmatch(r"[\w.+%-]+@[a-zA-Z0-9.-]+",email):
+        email = ""
+    name, _, domain = email.partition("@")
     prefix = min(3, len(name)//2)
     suffix = min(2, max(0, len(name)-prefix-2))
     masked = name[:prefix] + "••" + (name[-suffix:] if suffix else "") + "@" + domain if domain else ""
-    identity = hashlib.sha256(json.dumps([provider, email.lower(), scope]).encode()).hexdigest() if email else ""
-    return dict(provider=provider, key=identity if scope else "", localId=identity, user=masked, plan=plan or "",
-                meters=[], extras=[], observed=now)
+    user = digest(provider,email.lower()) if email else ""
+    identity = digest(user,scope) if user and isinstance(scope,str) and scope else ""
+    row = dict(provider=provider,key=identity,localId=identity or user,user=masked,plan=label(plan),
+               meters=[],extras=[],observed=0)
+    if warning:
+        row["warning"] = warning
+    return row
 
-def add(a, group, window, left, reset, observed=None):
-    if not 0 <= left <= 100:
+def add(a, group, window, used, reset, observed=None):
+    if not number(used) or not 0 <= used <= 100:
         return
-    a["meters"].append(dict(group=group, window=window, left=round(left, 5),
-                            reset=stamp(reset), observed=stamp(observed) if observed is not None else now))
+    try:
+        reset = stamp(reset)
+        seen = stamp(observed) if observed is not None else a["observed"]
+    except errors:
+        return
+    a["meters"].append(dict(group=label(group),window=label(window,"Limit"),left=round(100-used,5),
+                            reset=reset,observed=seen))
 
 def period(minutes, fallback):
-    return {300:"5h",1440:"Day",10080:"Week",43200:"30d"}.get(minutes, str(minutes)+"m" if minutes else fallback)
+    if not number(minutes) or minutes<=0:
+        return fallback
+    return {300:"5h",1440:"Day",10080:"Week",43200:"30d"}.get(minutes,f"{minutes:g}m")
 
-def extra(a, label, value, expires=0, **info):
-    if value is not None:
-        a["extras"].append(dict(label=label, value=str(value), expires=stamp(expires), **info))
+def extra(a, name, value, expires=0, **info):
+    if number(value) or (isinstance(value,str) and re.fullmatch(
+            r"Unlimited|(?:[A-Z]{3} ?|[$€£¥])?-?\d[\d.,]*(?: ?(?:[A-Z]{3}|credits|points|requests|resets))?",value)):
+        a["extras"].append(dict(label=name,value=str(value),expires=stamp(expires),**info))
 
-def codex():
-    with subprocess.Popen(["codex", "app-server"], text=True, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
-        import threading
-        timer = threading.Timer(10, proc.kill)
+def banked(a, total, dates):
+    by_expiry = Counter(stamp(date) for date in dates)
+    for expiry,count in sorted(by_expiry.items()):
+        extra(a,"Banked resets",count,expiry)
+    missing = total-sum(by_expiry.values())
+    if missing>0:
+        extra(a,"Banked resets",missing,partial=True)
+
+def readings(a):
+    return a["meters"] or a["extras"]
+
+# Each CLI has its own process group, outside the signal Rex sends on close.
+running = set()
+def cancel(*_):
+    global deadline
+    deadline = None
+    for stop in tuple(running):
+        stop()
+    sys.exit()
+
+signal.signal(signal.SIGTERM, cancel)
+
+def timeout(seconds):
+    if deadline is None:
+        sys.exit()
+    left = deadline-time.monotonic()
+    if left<=0:
+        raise TimeoutError()
+    return min(seconds,left)
+
+@contextmanager
+def process(cmd, seconds, **kwargs):
+    seconds = timeout(seconds)
+    with subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                          start_new_session=True,**kwargs) as proc:
+        expired = False
+        def stop(timed_out=False):
+            nonlocal expired
+            expired = timed_out
+            try:
+                os.killpg(proc.pid,signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        timer = threading.Timer(seconds,stop,args=(True,))
         timer.start()
-        def call(i, method, params):
-            print(json.dumps(dict(id=i, method=method, params=params)), file=proc.stdin, flush=True)
-            for line in proc.stdout:
-                msg = json.loads(line)
-                if msg.get("id") == i:
-                    return msg["result"]
-            raise ValueError()
+        running.add(stop)
         try:
-            call(0, "initialize", {"clientInfo":{"name":"rex-usage","version":"1"}})
-            print('{"method":"initialized"}', file=proc.stdin, flush=True)
-            account_data = call(1, "account/read", {"refreshToken":False})["account"]
-            limits = call(2, "account/rateLimits/read", {})
+            if deadline is None:
+                sys.exit()
+            yield proc
         finally:
+            running.remove(stop)
             timer.cancel()
-            proc.kill()
-    a = account("Codex", account_data.get("email"), limits.get("accountId"), account_data.get("planType"))
+            timer.join()
+            if expired:
+                raise TimeoutError()
+            if proc.returncode is None:
+                stop()
+            if deadline is None:
+                sys.exit()
+
+def run(args, seconds=6, check=False, **kwargs):
+    with process(args,seconds,stdin=subprocess.DEVNULL,text=True,**kwargs) as proc:
+        output,_ = proc.communicate()
+    result = subprocess.CompletedProcess(args,proc.returncode,output)
+    if check:
+        result.check_returncode()
+    return result
+
+class RpcError(ValueError):
+    pass
+
+def frame(stream):
+    size = 0
+    while True:
+        line = stream.readline(4096)
+        if not line.endswith(b"\n"):
+            raise ValueError()
+        if not line.strip():
+            break
+        name,_,value = line.partition(b":")
+        if name.lower()==b"content-length":
+            size = int(value)
+    if not 0<size<=1048576:
+        raise ValueError()
+    return stream.read(size)
+
+@contextmanager
+def rpc(cmd, framed=False, version=False, env=None):
+    with process(cmd,10,stdin=subprocess.PIPE,cwd=home,env=env) as proc:
+        def call(i, method, params):
+            request = dict(method=method)
+            if i is not None:
+                request.update(id=i,params=params)
+            if framed or version:
+                request["jsonrpc"] = "2.0"
+            data = json.dumps(request).encode()
+            if framed:
+                data = f"Content-Length: {len(data)}\r\n\r\n".encode()+data
+            else:
+                data += b"\n"
+            proc.stdin.write(data)
+            proc.stdin.flush()
+            while i is not None:
+                msg = json.loads(frame(proc.stdout) if framed else proc.stdout.readline(1048576))
+                if msg.get("id")==i and "method" not in msg:
+                    if msg.get("error"):
+                        raise RpcError(msg["error"].get("code"))
+                    return msg["result"]
+        yield call
+
+def codex_login(call):
+    result = call(1,"account/read",{"refreshToken":False})
+    info = result["account"]
+    if info is None:
+        return account("Codex",warning="Signed out")
+    if info.get("type","chatgpt")!="chatgpt":
+        return account("Codex",warning="No subscription")
+    a = account("Codex",info.get("email"),plan=info.get("planType"))
+    a["principal"] = a["localId"]
+    user = result.get("userId")
+    if a["localId"] or user:
+        a["localId"] = digest(a["localId"],user,info.get("workspaceName"),a["plan"])
+    return a
+
+def codex(a, call):
+    limits = call(2,"account/rateLimits/read",{})
     if limits.get("ordinaryUsageAllowed") is False:
         a["warning"] = "Usage restricted"
     bank = limits.get("rateLimitResetCredits")
     if bank:
-        from collections import Counter
-        dates = Counter(c.get("expiresAt") or 0 for c in bank.get("credits") or [] if c["status"]=="available")
-        for expiry, count in sorted(dates.items()):
-            extra(a, "Banked resets", count, expiry)
-        # A capped credit list leaves some expiration dates unknown.
-        missing = bank["availableCount"] - sum(dates.values())
-        if missing>0:
-            extra(a, "Banked resets", missing, partial=True)
+        banked(a,bank["availableCount"],(c.get("expiresAt") for c in bank.get("credits") or []
+                                         if c["status"]=="available"))
     primary = limits["rateLimits"]
     credits = primary.get("credits") or {}
-    extra(a, "Credits", "Unlimited" if credits.get("unlimited") else credits.get("balance"))
-    for name, q in (limits.get("rateLimitsByLimitId") or {"codex":primary}).items():
-        group = "" if name == "codex" else q.get("limitName") or name
+    extra(a,"Credits","Unlimited" if credits.get("unlimited") else credits.get("balance"))
+    for name,q in (limits.get("rateLimitsByLimitId") or {"codex":primary}).items():
+        group = "" if name=="codex" else q.get("limitName") or name
         for slot in ("primary","secondary"):
             w = q.get(slot)
             if w:
-                add(a, group, period(w.get("windowDurationMins"),slot), 100-w["usedPercent"], w.get("resetsAt"))
-        individual = q.get("individualLimit")
-        if individual and individual.get("limit") != "unlimited" and individual.get("remainingPercent") is not None:
-            add(a, group, "Budget", individual["remainingPercent"], individual.get("resetsAt"))
-    return a
+                add(a,group,period(w.get("windowDurationMins"),slot),w.get("usedPercent"),w.get("resetsAt"))
+        budget = q.get("individualLimit")
+        if budget:
+            if budget.get("limit")=="unlimited":
+                extra(a,label(group,"Budget"),"Unlimited",budget.get("resetsAt"))
+            elif number(budget.get("remainingPercent")):
+                add(a,group,"Budget",100-budget["remainingPercent"],budget.get("resetsAt"))
+    if a["principal"] and isinstance(limits.get("accountId"),str) and limits["accountId"]:
+        a["key"] = digest(a["principal"],limits["accountId"])
 
-def cli(*args):
-    return json.loads(subprocess.check_output(args, timeout=6, stderr=subprocess.DEVNULL))
+def claude_login(cmd):
+    result = run(cmd+["auth","status","--json"],3,cwd=home)
+    if result.returncode and len(cmd)==1 and not result.stdout.strip():
+        cmd.append("--subscription")
+        result = run(cmd+["auth","status","--json"],3,cwd=home)
+    info = json.loads(result.stdout)
+    if info["loggedIn"] is False:
+        return account("Claude",warning="Signed out")
+    result.check_returncode()
+    method = info.get("authMethod")
+    plan = info.get("planTier") or info.get("subscriptionType")
+    if info["loggedIn"] is not True or method not in ("claude.ai","oauth_token",None) or (
+            not method and (info.get("apiKeySource") or not (plan or info.get("email")))):
+        return account("Claude",warning="No subscription")
+    return account("Claude",info.get("email"),info.get("orgId"),plan)
 
-def claude():
-    path = pathlib.Path(config.get("claudeFile") or home/".cache/claude-statusline/rate-limits.json").expanduser()
-    if not path.is_file():
-        if shutil.which("claude") or config.get("claudeFile"):
-            return dict(account("Claude"), warning="Connect statusline")
-        return None
-    login = {}
-    for args in ([], ["--subscription"]):
-        try:
-            status = cli("claude", *args, "auth", "status")
-            if status.get("loggedIn"):
-                login = status
-            break
-        except subprocess.CalledProcessError:
+def claude(a, cmd):
+    version = run(cmd+["--version"],2,check=True,cwd=home).stdout.strip()
+    match = re.fullmatch(r"2\.1\.(\d+) \(Claude Code\)",version)
+    if not match or int(match[1])<328 or os.environ.get("CLAUDE_CODE_SIMPLE") in ("1","true"):
+        a["warning"] = "Unsupported CLI"
+        return
+    flags = ["-p","/usage","--output-format","json","--verbose","--safe-mode","--tools","","--strict-mcp-config",
+             "--setting-sources","","--settings",'{"disableAllHooks":true,"disableDeepLinkRegistration":"disable"}',
+             "--no-session-persistence"]
+    env = dict(os.environ,DISABLE_TELEMETRY="1",DISABLE_ERROR_REPORTING="1",DISABLE_AUTOUPDATER="1")
+    messages = json.loads(run(cmd+flags,check=True,cwd=home,env=env).stdout)
+    for msg in messages if isinstance(messages,list) else [messages]:
+        if not isinstance(msg,dict) or not msg.get("usage_report"):
             continue
-        except errors:
-            break
-    a = account("Claude", login.get("email"), login.get("orgId"), login.get("planTier") or login.get("subscriptionType"))
+        limits = msg["usage_report"]["rate_limits"]["limits"]
+        if limits==[]:
+            a["warning"] = "No meters"
+        for w in limits:
+            if not isinstance(w,dict):
+                continue
+            # is_active selects one indicator. Other windows still carry real readings.
+            kind = w.get("kind")
+            group = ""
+            if kind=="weekly_scoped":
+                scope = w.get("scope")
+                if not isinstance(scope,dict):
+                    continue
+                model = scope.get("model") or scope.get("surface") or {}
+                group = label(model.get("display_name")) if isinstance(model,dict) else ""
+                if not group:
+                    continue
+            elif kind not in ("session","weekly_all"):
+                continue
+            add(a,group,"5h" if kind=="session" else "Week",w.get("percent"),w.get("resets_at"))
+        return
+
+def claude_file(path):
+    a = account("Claude")
+    a["note"] = "Status line · Account unknown"
+    if not path.is_file():
+        return dict(a,warning="File not found")
     modified = path.stat().st_mtime
     data = json.loads(path.read_text())
-    data = data.get("rate_limits",data)
-    for kind, w in data.items():
-        if not isinstance(w,dict) or w.get("used_percentage") is None:
+    for kind,w in data.get("rate_limits",data).items():
+        if not isinstance(w,dict):
             continue
         group = ""
-        if kind.startswith("weekly_scoped:") or kind.startswith("seven_day_"):
+        if kind.startswith(("weekly_scoped:","seven_day_")):
             group = kind.split(":",1)[1] if ":" in kind else kind[10:]
             kind = "seven_day"
         window = {"five_hour":"5h","seven_day":"Week"}.get(kind,kind)
-        add(a, group, window, 100-w["used_percentage"], w.get("resets_at"), w.get("observed_at", modified) or 0)
-    a["observed"] = max((m["observed"] for m in a["meters"]), default=0)
+        add(a,group,window,w.get("used_percentage"),w.get("resets_at"),w.get("observed_at",modified) or 0)
+    a["observed"] = max((m["observed"] for m in a["meters"]),default=0)
+    if not readings(a):
+        a["warning"] = "No readings"
     return a
 
-def agy():
-    a = account("agy")
-    for group in cli("agy","usage","--json")["command"]["data"]["groups"]:
-        for w in group["buckets"]:
-            if w.get("remaining_fraction") is not None:
-                add(a, group["name"], "Week" if w["window"]=="weekly" else w["window"],
-                    100*w["remaining_fraction"], w.get("reset_time"))
+def agy_login(binary):
+    result = run([binary,"login","--status"],2,env=dict(os.environ,AGY_CLI_DISABLE_AUTO_UPDATE="true"))
+    if re.search(r"(?i)\b(not (signed|logged) in|signed out|logged out)\b",result.stdout):
+        return account("agy",warning="Signed out")
+    match = re.search(r"[\w.+%-]+@[\w.-]+\w",result.stdout)
+    return account("agy",match[0] if match and not result.returncode else "")
+
+def agy(a,binary):
+    result = json.loads(run([binary,"usage","--json"],check=True,
+                            env=dict(os.environ,AGY_CLI_DISABLE_AUTO_UPDATE="true")).stdout)
+    command = result.get("command",{})
+    if result.get("status","SUCCESS")!="SUCCESS" or command.get("name","usage")!="usage":
+        raise ValueError()
+    data = command.get("data",result)
+    a["plan"] = label(data.get("plan_tier") or data.get("planTier") or result.get("plan_tier"))
+    for group in data["groups"]:
+        if not isinstance(group,dict):
+            continue
+        for w in group.get("buckets") or []:
+            if not isinstance(w,dict) or w.get("disabled"):
+                continue
+            value = w.get("remaining_fraction",w.get("remainingFraction"))
+            if number(value) and 0<=value<=1:
+                window = w.get("window")
+                add(a,group.get("name") or group.get("display_name") or group.get("displayName"),
+                    {"weekly":"Week","five_hour":"5h"}.get(window,window),
+                    100-value*100,w.get("reset_time",w.get("resetTime")))
+
+def copilot_login(call):
+    call(0,"connect",{})
+    try:
+        auth = call(1,"account.getCurrentAuth",{}).get("authInfo") or {}
+        kind = auth.get("type")
+    except RpcError as exc:
+        if exc.args!=(-32601,):
+            raise
+        auth = call(2,"auth.getStatus",{})
+        if auth.get("isAuthenticated") is not True:
+            return account("Copilot",warning="Signed out")
+        kind = auth.get("authType")
+    if not auth:
+        return account("Copilot",warning="Signed out")
+    # Never use a fallback gh CLI login or environment token as a Copilot account.
+    if kind not in ("user","account"):
+        return account("Copilot",warning="No Copilot login")
+    user = auth.get("copilotUser") or {}
+    login = auth.get("login") or user.get("login")
+    host = auth.get("host")
+    if not login or not host or user.get("login",login).lower()!=login.lower():
+        return account("Copilot",warning="Unverified login")
+    a = account("Copilot",plan=user.get("copilot_plan"))
+    # An authority and login do not establish which organization paid for a seat.
+    a["localId"] = digest("Copilot",host.lower(),login.lower(),user.get("access_type_sku"))
+    a["user"] = "GH "+a["localId"][:5]
     return a
 
-def go():
-    data = cli("curl","-q","-fsS","--max-time","5","--variable","%OPENCODE_GO_API_KEY",
-               "--expand-header","Authorization: Bearer {{OPENCODE_GO_API_KEY}}",
-               "https://opencode.ai/inference/go/v1/usage")
-    a = account("Go")
+def copilot(a,call):
+    limits = call(3,"account.getQuota",{"cachePolicy":"refresh"} if config.get("refresh") else {})
+    details = limits.get("details") or {}
+    if details.get("provider","copilot")!="copilot":
+        a["warning"] = "Unsupported plan"
+        return
+    windows = {"PT5H":"5h","P1D":"Day","P1W":"Week","P7D":"Week","P1M":"Month","P30D":"30d"}
+    if "meters" in limits:
+        entries = limits["meters"]
+    else:
+        # Only the legacy quotaSnapshots contract guarantees calendar months.
+        entries = [dict(id=key,windowDuration="P1M",resetsAt=q.get("resetDate"),
+                        percentRemaining=q.get("remainingPercentage"),unlimited=q.get("isUnlimitedEntitlement"))
+                   for key,q in (limits.get("quotaSnapshots") or {}).items() if isinstance(q,dict)
+                   and (q.get("isUnlimitedEntitlement") or number(q.get("entitlementRequests"))
+                        and q["entitlementRequests"]>0)]
+    for w in entries or []:
+        if not isinstance(w,dict):
+            continue
+        group = label(w.get("id")).replace("_"," ")
+        if not group:
+            continue
+        duration = w.get("windowDuration")
+        window = windows.get(duration,label(duration) or label(w.get("windowDisplayName"),"Limit"))
+        left = w.get("percentRemaining")
+        if w.get("unlimited") is True:
+            try:
+                extra(a,group+" "+window,"Unlimited",w.get("resetsAt"))
+            except errors:
+                continue
+        elif number(left):
+            add(a,group,window,100-left,w.get("resetsAt"))
+    if not readings(a):
+        a["warning"] = "No meters"
+
+def commands(binary,env):
+    # Some agents interpret an unrecognized subcommand as a prompt.
+    help = run([binary,"--help"],3,cwd=home,env=env,check=True).stdout
+    section = re.search(r"(?m)^Commands:[ \t]*\n((?:[ \t]+.*\n?|\n)+)",help)
+    return dict(re.findall(r"(?m)^[ \t]+([\w-]+)[ \t]+(.*)$",section[1])) if section else {}
+
+def muse(binary):
+    a = account("Muse")
+    env = dict(os.environ,MUSE_LOGIN="0",MUSE_NO_AUTO_UPDATE="1",NO_COLOR="1")
+    if "allowance" not in commands(binary,env).get("usage","").lower():
+        return dict(a,warning="Unsupported CLI")
+    data = json.loads(run([binary,"usage","--json"],check=True,cwd=home,env=env).stdout)
+    if type(data.get("schemaVersion"))!=int or data["schemaVersion"]!=1:
+        return dict(a,warning="Unsupported CLI")
+    usage = data.get("allowance")
+    if not usage or data.get("reason"):
+        return dict(a,warning="Signed out" if data.get("reason")=="not_logged_in" else "No allowance")
+    a["plan"] = label(usage.get("tier"))
+    at = usage.get("asOfMs")
+    if number(at) and 0<at<=(time.time()+1)*1000:
+        a["observed"] = stamp(at/1000)
+    else:
+        a["warning"] = "Time unknown"
+    for key,title in (("window","Session"),("weekly","Week")):
+        w = usage.get(key)
+        if not isinstance(w,dict):
+            continue
+        reset = w.get("resetsAtMs")
+        if reset is None or number(reset) and reset>=0:
+            add(a,"",period(w.get("windowDurationMins"),title),w.get("usedPercent"),reset and reset/1000)
+    return a
+
+def grok(binary):
+    a = account("Grok")
+    env = dict(os.environ,GROK_DISABLE_AUTOUPDATER="1",NO_COLOR="1")
+    options = commands(binary,env)
+    if "usage" in options and "plan" in options["usage"].lower():
+        # Prevent launching the daemon or browser if the socket disappears.
+        sock = pathlib.Path(env.get("GROK_HOME",home/".grok"))/"agent-host-daemon/daemon.sock"
+        if not sock.is_socket():
+            return dict(a,warning="Service unavailable")
+        result = run(["/usr/bin/sandbox-exec","-p","(version 1)(allow default)(deny process-fork)",
+                      binary,"usage","--json"],cwd=home,env=env,check=True)
+        data = json.loads(result.stdout)
+        if data.get("status")!="ok" or data.get("partialFailure") is not None:
+            return dict(a,warning="No plan reading")
+        a["plan"] = label(data.get("plan"))
+        a["observed"] = now
+        window = {"weekly":"Week","monthly":"Month"}.get(data.get("period"))
+        if window:
+            add(a,"",window,data.get("usedPercent"),data.get("resetsAt"))
+    elif "grok" in options.get("agent","").lower() and "grok" in pathlib.Path(binary).name:
+        # Legacy usage reports sessions. ACP exposes billing without creating one.
+        help = run([binary,"agent","--help"],2,cwd=home,env=env,check=True).stdout
+        if "--no-leader" not in help or not re.search(r"(?m)^\s+stdio\b",help):
+            return dict(a,warning="Unsupported CLI")
+        with rpc([binary,"agent","--no-leader","stdio"],version=True,env=env) as call:
+            call(0,"initialize",{"protocolVersion":1,"clientCapabilities":{}})
+            data = call(1,"_x.ai/billing",{})
+        q = data.get("config") or {}
+        a["plan"] = label(data.get("subscription_tier"))
+        a["observed"] = now
+        p = q.get("currentPeriod") or {}
+        window = {"USAGE_PERIOD_TYPE_WEEKLY":"Week","USAGE_PERIOD_TYPE_MONTHLY":"Month"}.get(p.get("type"))
+        if window:
+            add(a,"",window,q.get("creditUsagePercent"),p.get("end"))
+        elif not p and not q.get("isUnifiedBillingUser"):
+            limit = (q.get("monthlyLimit") or {}).get("val")
+            used = (q.get("used") or {}).get("val")
+            if number(limit) and limit>0 and number(used):
+                add(a,"","Month",100*used/limit,q.get("billingPeriodEnd"))
+        cents = (q.get("prepaidBalance") or {}).get("val")
+        if type(cents)==int and cents>=0:
+            extra(a,"Prepaid",f"${cents/100:.2f}")
+    else:
+        return dict(a,warning="Unsupported CLI")
+    return a
+
+def status(name,binary):
+    if name=="devin":
+        result = run([binary,"auth","status"],cwd=home)
+        if "Not logged in" in result.stdout:
+            return account("Devin",warning="Signed out")
+        result.check_returncode()
+        if "Logged in" not in result.stdout:
+            raise ValueError()
+        fields = dict(re.findall(r"(?m)^[ \t]*(Email|Tier|Plan|Team ID):[ \t]*(.*)$",result.stdout))
+        a = account("Devin",fields.get("Email"),plan=fields.get("Tier") or fields.get("Plan"))
+        a["localId"] = digest(name,a["localId"],fields.get("Team ID"))
+    else:
+        if os.environ.get("CURSOR_API_KEY") or os.environ.get("CURSOR_AUTH_TOKEN"):
+            return account("Cursor",warning="Unverified login")
+        report = json.loads(run([binary,"status","--format","json"],cwd=home).stdout)
+        if report.get("status")=="unauthenticated":
+            return account("Cursor",warning="Signed out")
+        if report.get("status")!="authenticated" or not all(report.get(k) is True for k in
+                ("isAuthenticated","hasAccessToken","hasRefreshToken")):
+            return account("Cursor",warning="Unverified login")
+        info = report["userInfo"]
+        a = account("Cursor",info.get("email"))
+        a["localId"] = digest(name,a["localId"],info.get("userId"))
+    return dict(a,warning="No CLI quota")
+
+def numeric(value):
+    if isinstance(value,str) and re.fullmatch(r"\d+(?:\.\d+)?",value):
+        value = float(value)
+    return value if number(value) else None
+
+def reset_time(value):
+    epoch = numeric(value)
+    return epoch/1000 if epoch and epoch>=10**12 else value
+
+def go(a, data):
     for name,w in data["usage"].items():
         window = {"rolling":"5h","weekly":"Week","monthly":"Month"}.get(name,name)
-        add(a, "", window, 100-w["percent"], w.get("resetsAt"))
+        add(a,"",window,w.get("percent"),w.get("resetsAt"))
+
+def zai(a, data):
+    if data.get("success") is False:
+        return
+    plan = data["data"]
+    a["plan"] = label(plan.get("planName") or plan.get("level"))
+    for w in plan["limits"]:
+        kind = w.get("type")
+        if kind not in ("TOKENS_LIMIT","CREDIT_LIMIT","TIME_LIMIT"):
+            continue
+        unit,n = w.get("unit"),w.get("number")
+        if unit==3 and number(n) and n>0:
+            window = f"{n:g}h"
+        else:
+            window = {5:"Month",6:"Week"}.get(unit,"Limit")
+        used,total = w.get("percentage"),w.get("usage")
+        if number(total) and total>0:
+            if number(w.get("currentValue")):
+                used = w["currentValue"]*100/total
+            elif number(w.get("remaining")):
+                used = 100-w["remaining"]*100/total
+        add(a,"MCP" if kind=="TIME_LIMIT" else "",window,used,reset_time(w.get("nextResetTime")))
+
+def kimi(a, data):
+    def reset(w):
+        return reset_time(w.get("reset_time") or w.get("resetTime") or w.get("reset_at") or w.get("resetAt"))
+
+    pools = data.get("usages") or {}
+    for field,camel,window in (("limit_5h","limit5h","5h"),("limit_7d","limit7d","Week"),
+                              ("limit_month_total","limitMonthTotal","Month"),
+                              ("limit_month_code","limitMonthCode","Monthly code")):
+        w = pools.get(field) or pools.get(camel) or {}
+        ratio = numeric(w.get("used_ratio",w.get("usedRatio")))
+        if ratio is not None:
+            add(a,"",window,ratio*100,reset(w))
+
+    def counts(window, w):
+        total,used = numeric(w.get("limit")),numeric(w.get("used"))
+        left = numeric(w.get("remaining"))
+        if total and total>0 and (used is not None or left is not None):
+            pct = (used if used is not None else total-left)*100/total
+            end = reset(w)
+            for m in a["meters"]:
+                if m["window"]==window:
+                    if 0<=pct<=100 and m["reset"] and abs(m["reset"]-stamp(end))<=2:
+                        m["left"] = min(m["left"],round(100-pct,5))
+                    return
+            add(a,"",window,pct,end)
+
+    if not pools or any(m["window"]=="Week" for m in a["meters"]):
+        counts("Week",data.get("usage") or {})
+    for entry in data.get("limits") or []:
+        w = entry.get("window") or {}
+        unit = str(w.get("timeUnit","")).split("_")[-1]
+        minutes = {"MINUTE":1,"HOUR":60,"DAY":1440,"WEEK":10080}.get(unit)
+        duration = numeric(w.get("duration"))
+        if minutes and duration:
+            counts(period(minutes*duration,"Limit"),entry.get("detail") or w)
+
+def minimax(a, data):
+    if data.get("base_resp",{}).get("status_code",0)!=0:
+        return
+    for model in data["model_remains"]:
+        group = model.get("model_name")
+        for kind,window,end in (("interval","5h","end_time"),("weekly","Week","weekly_end_time")):
+            prefix = "current_"+kind
+            status = model.get(prefix+"_status")
+            left = model.get(prefix+"_remaining_percent")
+            if status!=3 and number(left):
+                add(a,"" if group=="general" else group,window,100-left,reset_time(model.get(end)))
+
+def mistral(a, data):
+    w = data["vibe_budget"]
+    if number(w.get("initial_budget")) and w["initial_budget"]>0 and number(w.get("usage_percentage")):
+        add(a,"","Month",min(100,w["usage_percentage"]),w.get("reset_at"))
+
+def ollama(a, data):
+    included = data.get("included") or {}
+    total,left = numeric(included.get("allowance_usd")),numeric(included.get("balance_usd"))
+    if total and total>0 and left is not None:
+        end = (included.get("period") or {}).get("until")
+        add(a,"","Month",100-left*100/total,end)
+        extra(a,"Included",f"${left:.2f}",end)
+    for field,window in (("session","Session"),("weekly","Week")):
+        w = included.get(field) or {}
+        if number(w.get("remaining_percent")):
+            add(a,"",window,100-w["remaining_percent"],w.get("resets_at"))
+    purchased = numeric((data.get("purchased") or {}).get("balance_usd"))
+    if purchased is not None:
+        extra(a,"Purchased",f"${purchased:.2f}")
+
+def cursor_plan(a, data):
+    plan = data["planUsage"]
+    used = numeric(plan.get("totalPercentUsed",plan.get("percentUsed")))
+    if used is None:
+        limit = numeric(plan.get("limit",plan.get("limitCents")))
+        spend = numeric(plan.get("includedSpend",plan.get("usedCents")))
+        if limit and spend is not None:
+            used = spend*100/limit
+    if used is not None:
+        add(a,"","Cycle",min(100,used),reset_time(data.get("billingCycleEnd") or plan.get("billingCycleEnd")))
+
+def devin_plan(a, data):
+    if data.get("is_quota_plan") is False or data.get("has_quota_allocation") is False:
+        a["warning"] = "No quota"
+        return
+    for kind,window in (("daily","Day"),("weekly","Week")):
+        if kind=="daily" and data.get("hide_daily_quota"):
+            continue
+        used = numeric(data.get(kind+"_percentage"))
+        if used is not None:
+            # Devin's top-level fields mix fractions with percentages. Exactly 1 means 1%.
+            add(a,"",window,used*100 if used<1 else used,reset_time(data.get(kind+"_reset_at")))
+
+plans = {
+    "cursor-api": ("Cursor","CURSOR_ACCESS_TOKEN","https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage",cursor_plan),
+    "devin-api": ("Devin","DEVIN_BEARER_TOKEN","https://app.devin.ai/api/{org}/billing/quota/usage",devin_plan),
+    "go": ("Go","OPENCODE_GO_API_KEY","https://opencode.ai/inference/go/v1/usage",go),
+    "zai": ("Z.ai","Z_AI_API_KEY","https://api.z.ai/api/monitor/usage/quota/limit",zai),
+    "glm": ("GLM","ZHIPU_API_KEY","https://open.bigmodel.cn/api/monitor/usage/quota/limit",zai),
+    "kimi": ("Kimi","KIMI_CODE_API_KEY","https://api.kimi.com/coding/v1/usages",kimi),
+    "minimax": ("MiniMax","MINIMAX_API_KEY","https://api.minimax.io/v1/token_plan/remains",minimax),
+    "minimax-cn": ("MiniMax","MINIMAX_CN_API_KEY","https://api.minimax.cn/v1/token_plan/remains",minimax),
+    "mistral": ("Vibe","MISTRAL_API_KEY","https://api.mistral.ai/v1/billing/budget",mistral),
+    "ollama": ("Ollama","OLLAMA_API_KEY","https://ollama.com/api/balance",ollama),
+}
+
+def plan_api(a, name, binary):
+    _,variable,url,parse = plans[name]
+    options = []
+    if name=="cursor-api":
+        options = ["--json","{}","-H","Connect-Protocol-Version: 1"]
+    elif name=="devin-api":
+        org = os.environ["DEVIN_ORGANIZATION"]
+        url = url.format(org=org)
+        options = ["-H","x-cog-org-id: "+org]
+    result = run([binary,"-q","-sS","--max-time","5","--max-filesize","1048576",
+                  *options,"--variable","%"+variable,"--expand-header","Authorization: Bearer {{"+variable+"}}",
+                  "--write-out","\\n%{response_code}",url])
+    if result.returncode in (5,6,7):
+        raise ConnectionError()
+    if result.returncode==28:
+        raise TimeoutError()
+    result.check_returncode()
+    body,status = result.stdout.rstrip().rsplit("\n",1)
+    if status in ("401","403"):
+        a["warning"] = "Access denied"
+    elif status=="200":
+        parse(a,json.loads(body))
+    else:
+        raise ValueError()
+
+clients = {
+    "codex": ("Codex",300), "claude": ("Claude",300), "agy": ("agy",900),
+    "copilot": ("Copilot",300), "grok": ("Grok",0), "cursor": ("Cursor",0),
+    "devin": ("Devin",0), "muse": ("Muse",0), "mmx": ("MiniMax",0),
+}
+providers = {**clients, **{name:(entry[0],900) for name,entry in plans.items()}}
+
+apps = {"codex":("ChatGPT","Codex"),"claude":("Claude",),"agy":("Antigravity",),
+        "copilot":("GitHub Copilot",),"cursor":("Cursor",),"grok":("Grok Build",),"devin":("Devin",)}
+
+def bundles(name):
+    for root in (home/"Applications",pathlib.Path("/Applications")):
+        for app in apps.get(name,()):
+            bundle = root/(app+".app")
+            if bundle.is_dir():
+                yield bundle
+
+def bundled(name):
+    if name=="codex":
+        for bundle in bundles(name):
+            for path in ("codex","codex-cli/bin/codex","codex-cli/CodexCLI.app/Contents/MacOS/codex"):
+                binary = shutil.which(str(bundle/"Contents/Resources"/path))
+                if binary:
+                    return binary
+    if name=="claude":
+        root = home/"Library/Application Support/Claude/claude-code"
+        versions = [p for p in root.glob("*") if re.fullmatch(r"\d+\.\d+\.\d+",p.name)]
+        for version in sorted(versions,key=lambda p:tuple(map(int,p.name.split("."))),reverse=True):
+            binary = shutil.which(str(version/"claude.app/Contents/MacOS/claude"))
+            if binary:
+                return binary
+
+def executable(name):
+    for folder in (*os.get_exec_path(),str(home/".local/bin")):
+        binary = shutil.which(name,path=folder)
+        if not binary:
+            continue
+        if name=="agy" and ".app/Contents/Resources/app/bin/" in os.path.realpath(binary):
+            continue  # The editor launcher can precede the CLI on PATH.
+        return binary
+
+def command(name):
+    if name in plans:
+        return shutil.which("curl")
+    if name=="cursor":
+        return cursor_cli
+    if name=="grok":
+        return grok_cli
+    return executable(name)
+
+@contextmanager
+def login(name,binary):
+    if name=="codex":
+        with rpc([binary,"app-server"]) as call:
+            call(0,"initialize",{"clientInfo":{"name":"rex-usage","version":"1"}})
+            call(None,"initialized",None)
+            yield codex_login(call),lambda a: codex(a,call)
+    elif name=="copilot":
+        with rpc([binary,"--headless","--stdio","--no-auto-update"],framed=True) as call:
+            yield copilot_login(call),lambda a: copilot(a,call)
+    elif name=="claude":
+        cmd = [binary]
+        if "claude-launcher" in pathlib.Path(binary).resolve().parts:
+            cmd.append("--subscription")
+        yield claude_login(cmd),lambda a: claude(a,cmd)
+    elif name=="agy":
+        try:
+            a = agy_login(binary)
+        except errors:
+            a = account("agy")
+        yield a,lambda a: agy(a,binary)
+    else:
+        provider,variable,_,_ = plans[name]
+        org = os.environ.get("DEVIN_ORGANIZATION") if name=="devin-api" else None
+        identity = digest(os.environ[variable],org) if org else digest(os.environ[variable])
+        yield dict(account(provider),localId=identity),lambda a:plan_api(a,name,binary)
+
+def failure(exc):
+    if isinstance(exc,ConnectionError):
+        return "Connection failed"
+    return "Timed out" if isinstance(exc,(TimeoutError,subprocess.TimeoutExpired)) else "Unavailable"
+
+def cached(name, folder, binary):
+    provider,ttl = providers[name]
+    def lookup(identity):
+        path = folder/(name+"-"+(identity or "unknown")+".json")
+        try:
+            saved = json.loads(path.read_text())
+            previous = saved["data"]
+            if previous["provider"]==provider and "meters" in previous and "extras" in previous:
+                return path,previous,time.time() < saved["until"] <= time.time()+ttl
+        except errors:
+            pass
+        return path,None,False
+
+    path = problem = None
+    try:
+        with login(name,binary) as (before,read):
+            if before.get("warning"):
+                return before
+            identity = before["localId"]
+            path,previous,reuse = lookup(identity)
+            if reuse:
+                return dict(previous,note="Cached" if identity else "Cached · Account unknown")
+            result = dict(before,observed=int(time.time()),meters=[],extras=[])
+            read(result)
+            if not readings(result) and not result.get("warning"):
+                raise ValueError()
+    except errors as exc:
+        if path is None:
+            raise
+        problem = failure(exc)
+
+    # A failed quota request can also mean the user switched accounts.
+    if name not in plans:
+        try:
+            with login(name,binary) as (after,_):
+                if after.get("warning"):
+                    return after
+                if identity!=after["localId"]:
+                    _,current,reuse = lookup(after["localId"])
+                    if after["localId"] and current and readings(current):
+                        return dict(current,note="Cached",stale=not reuse or current.get("stale",False))
+                    return account(provider,warning="Account changed")
+        except errors as exc:
+            problem = problem or failure(exc)
+    if problem:
+        if problem in ("Timed out","Connection failed"):
+            ttl = 60
+        if previous and readings(previous):
+            result = dict(previous,stale=True)
+        else:
+            result = dict(before,warning=problem)
+    result.pop("principal",None)
+    if not readings(result):
+        result["observed"] = 0
+    if result.get("warning")=="Unsupported CLI":
+        return result  # A bundled client for this account may support the command.
+    if name in plans:
+        result["localId"] = ""
+    if not identity:
+        result.update(note="Account unknown",key="")
+    with tempfile.NamedTemporaryFile(dir=folder,mode="w",delete=False) as tmp:
+        json.dump(dict(until=int(time.time())+ttl,data=result),tmp)
+    os.replace(tmp.name,path)
+    return result
+
+def native(name,binary):
+    provider,ttl = providers[name]
+    if name=="devin-api" and not re.fullmatch(r"org_[a-zA-Z0-9_-]+",os.environ.get("DEVIN_ORGANIZATION","")):
+        return account(provider,warning="Set organization")
+    if name in plans and not re.fullmatch(r"[!-~]+",os.environ.get(plans[name][1],"")):
+        return account(provider,warning="Not configured")
+    if not binary:
+        if next(bundles(name),None):
+            return account(provider,warning="Desktop · No CLI")
+        if settings.get(name):
+            return account(provider,warning="Command not found")
+        return None
+    folder = home/".cache/rex-usage"
+    folder.mkdir(parents=True,exist_ok=True,mode=0o700)
+    with (folder/(name+".lock")).open("a") as lock:
+        while True:
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(timeout(.05))
+        if ttl:
+            return cached(name,folder,binary)
+        if name=="mmx":
+            a = dict(account("MiniMax"),observed=now)
+            minimax(a,json.loads(run([binary,"quota","show","--output","json"],check=True,cwd=home).stdout))
+            if not readings(a):
+                a.update(observed=0,warning="No plan reading")
+            return a
+        if name in ("muse","grok"):
+            # These readings lack a stable account ID and cannot be reused.
+            a = muse(binary) if name=="muse" else grok(binary)
+            if not readings(a):
+                a.setdefault("warning","No meters")
+            return a
+        return status(name,binary)
+
+names = {"opencodego":"Go","opencode-go":"Go","copilot":"Copilot","cursor":"Cursor","gemini":"Gemini",
+         "codex":"Codex","chatgpt":"Codex","claude":"Claude","claude-code":"Claude","antigravity":"agy",
+         "amp":"Amp","devin":"Devin","grok":"Grok","muse":"Muse","ollama":"Ollama","opencode":"OpenCode",
+         "openrouter":"OpenRouter","zai":"Z.ai","kimi":"Kimi","minimax":"MiniMax","qwen":"Qwen","glm":"GLM"}
+
+def imported(a, source, identity):
+    a.update(note=source,localId=digest(source,a["provider"],a["localId"],identity),key="")
+    if not a["observed"]:
+        a.setdefault("warning","Time unknown")
+    elif not readings(a):
+        a.setdefault("warning","No readings")
     return a
 
-def snapshot(item):
+def openusage():
+    bundle = "Applications/OpenUsage.app/Contents/Helpers/openusage"
+    candidates = ("openusage",str(home/bundle),"/"+bundle)
+    helpers = dict.fromkeys(path for path in map(shutil.which,candidates) if path)
+    # Older helpers may refresh every account even without --force.
+    for helper in helpers:
+        usage = run([helper,"--help"],2)
+        if not usage.returncode and "openusage.limits.v2" in usage.stdout:
+            break
+    else:
+        return [account("OpenUsage",warning="Unsupported CLI" if helpers else "Command not found")]
+    result = run([helper])
+    if result.returncode==4:
+        return [account("OpenUsage",warning="No saved readings")]
+    result.check_returncode()
+    data = json.loads(result.stdout)
+    if data["schema"]!="openusage.limits.v2":
+        raise ValueError()
+    rows = []
+    for key,info in sorted(data["providers"].items()):
+        try:
+            kind = key.split("@",1)[0]
+            provider = "Grok Build" if kind=="cursor" else names.get(kind,label(kind,"Provider"))
+            a = account(provider,plan=info.get("plan"))
+            a["user"] = "OU "+digest(key)[:5]
+            a["observed"] = stamp(info["fetchedAt"])
+            expires = stamp(info.get("expiresAt"))
+            a["expires"] = expires
+            a["stale"] = bool(info.get("stale") or expires and expires<=now)
+            for name,r in info["resources"].items():
+                if not isinstance(r,dict):
+                    continue
+                if name=="rateLimitResets" and r.get("kind")=="balance" and number(r.get("available")):
+                    banked(a,r["available"],r.get("expiresAt") or [])
+                elif r.get("kind")=="balance":
+                    unit = label(r.get("unit"),"Balance")
+                    title = unit.upper() if len(unit)==3 else unit.capitalize()
+                    extra(a,title,r.get("available"))
+                elif r.get("kind")=="consumption" and number(r.get("utilization")):
+                    limit = r.get("limit")
+                    if "limit" in r and (not number(limit) or limit<=0):
+                        continue
+                    seconds = r.get("windowSeconds")
+                    window = period(seconds/60 if number(seconds) else None,name)
+                    add(a,"" if name in ("session","weekly","daily","monthly") or window==name else name,
+                        window,r["utilization"]*100,r.get("resetsAt"))
+            rows.append(imported(a,"OpenUsage",key))
+        except errors:
+            rows.append(account("OpenUsage",warning="Invalid reading"))
+    return rows or [account("OpenUsage",warning="No saved readings")]
+
+def codexbar(item, provider):
     u = item["usage"]
     ident = u.get("identity") or u
-    provider = {"opencodego":"Go","copilot":"Copilot","cursor":"Cursor","gemini":"Gemini",
-                "codex":"Codex","claude":"Claude","antigravity":"agy"}.get(item["provider"],item["provider"])
-    a = account(provider, ident.get("accountEmail"), plan=ident.get("loginMethod"))
+    scope = ident.get("accountID") or ident.get("accountOrganization")
+    a = account(provider,ident.get("accountEmail"),scope,ident.get("loginMethod"))
     a["observed"] = stamp(u.get("updatedAt"))
-    if u.get("dataConfidence")=="estimated" or not a["observed"]:
+    if u.get("dataConfidence") in ("estimated","unknown") or not a["observed"]:
         a["warning"] = "Unverified reading"
         return a
     for slot in ("primary","secondary","tertiary"):
         w = u.get(slot)
-        if w and w.get("usedPercent") is not None:
-            label = (item.get("rateWindowLabels") or {}).get(slot) or slot
-            add(a, "", period(w.get("windowMinutes"),label), 100-w["usedPercent"], w.get("resetsAt"), a["observed"])
+        if isinstance(w,dict):
+            title = (item.get("rateWindowLabels") or {}).get(slot) or slot
+            add(a,"",period(w.get("windowMinutes"),title),w.get("usedPercent"),w.get("resetsAt"))
     credits = item.get("credits") or {}
-    extra(a, "Credits", credits.get("remaining"), credits.get("expiresAt"))
+    extra(a,"Credits",credits.get("remaining"),credits.get("expiresAt"))
     bank = item.get("resetCredits") or {}
-    extra(a, "Banked resets", bank.get("available"), bank.get("nextExpiresAt"), summary=True)
-    if not a["meters"] and not a["extras"]:
-        a["warning"]="No readings"
+    if number(bank.get("available")) and bank["available"]>0:
+        extra(a,"Banked resets",bank["available"],bank.get("nextExpiresAt"),summary=True)
     return a
 
-providers = {"go":("Go",go,900), "codex":("Codex",codex,300),
-             "agy":("agy",agy,900), "claude":("Claude",claude,0)}
+def magpie(item, provider):
+    a = account(provider,item.get("user"),plan=item.get("plan"))
+    a["observed"] = stamp(item.get("readAt") or item.get("asOf"))
+    if item.get("error") and not item.get("asOf"):
+        a["warning"] = "Unavailable"
+        return a
+    if item.get("readDeferred"):
+        a["warning"] = "Read deferred"
+    if item.get("error") or item.get("readError"):
+        a["stale"] = True
+    if item.get("until") and stamp(item["until"])<=now and item.get("renew")=="off":
+        a["warning"] = "Plan ended"
+        return a
+    extra(a,"Balance",item.get("balance"))
+    for w in item.get("windows") or []:
+        if not isinstance(w,dict) or w.get("text") or w.get("notReadSince") or w.get("group"):
+            continue
+        title = label(w.get("name"))
+        if not title:
+            continue
+        window = {"5 hours":"5h","weekly":"Week","7d":"Week","7 days":"Week","monthly":"Month"}.get(title.lower(),title)
+        group = w.get("pool") or w.get("lane") or ""
+        if w.get("balance") is not None:
+            extra(a,label(w.get("unit"),title),w["balance"])
+        elif w.get("unlimited"):
+            extra(a,title,"Unlimited",w.get("resetsAt"))
+        elif number(w.get("remaining")):
+            add(a,group,window,100-w["remaining"],w.get("resetsAt"))
+    return a
 
-# Share the cooldown across panels on this host, including failed probes.
-def probe(name):
-    if name not in providers:
-        return dict(account("Source"),warning="Unknown source")
-    if name=="go" and not os.environ.get("OPENCODE_GO_API_KEY"):
-        return dict(account("Go"),warning="Not configured")
-    if name not in ("go","claude") and not shutil.which(name):
-        return None
-    provider, fn, ttl = providers[name]
-    failed = account(provider)
-    failed["warning"] = "Unavailable"
+def match_id(a):
+    # Only agy identifies its subscription by email alone. Other logins need a scope.
+    return a["localId"] if a["provider"]=="agy" else a["key"]
+
+def snapshot(item, filename):
+    kind = item["provider"].lower()
+    provider = names.get(kind,label(kind,"Provider"))
+    if "usage" in item:
+        a = codexbar(item,provider)
+        source,identity = "CodexBar",item.get("account")
+    elif item.get("kind") in ("subscription","plan","balance") or "windows" in item:
+        if item.get("from"):
+            return None
+        a = magpie(item,provider)
+        source,identity = "Magpie",item.get("pin")
+    else:
+        raise ValueError()
+    native = preferred.get(match_id(a))
+    if native:
+        windows = {(m["group"],m["window"]) for m in native["meters"] if not m["reset"] or m["reset"]>now}
+        extras = {e["label"] for e in native["extras"] if not e["expires"] or e["expires"]>now}
+        a["meters"] = [m for m in a["meters"] if (m["group"],m["window"]) not in windows]
+        a["extras"] = [e for e in a["extras"] if e["label"] not in extras]
+        if not readings(a):
+            return None
+    imported(a,source,[filename,identity])
+    if source=="Magpie" and item.get("asOf"):
+        a["note"] += " · Cached"
+    return a
+
+def probe(name,binary,bundled_cli):
     try:
-        if not ttl:
-            return fn()
-        folder = home/".cache/rex-usage"
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        path = folder/(name+".json")
-        with (folder/(name+".lock")).open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            saved = {}
-            if path.exists():
-                try:
-                    saved = json.loads(path.read_text())
-                except ValueError:
-                    pass
-            checked = int(time.time())
-            if checked < saved.get("until",0) <= checked+ttl:
-                return saved["data"]
-            try:
-                result = fn()
-            except errors:
-                result = saved.get("data",failed)
-                result["stale"] = bool(result["meters"] or result["extras"])
-                if not result["stale"]:
-                    result["warning"] = "Unavailable"
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(dict(until=int(time.time())+ttl,data=result)))
-            tmp.replace(path)
-            return result
-    except errors:
-        return failed
+        a = native(name,binary)
+    except errors as exc:
+        a = account(providers[name][0],warning=failure(exc))
+    if not a:
+        return None
+    a["native"] = True
+    if readings(a):
+        details = [a.get("note") or ("Plan API" if name in plans else "CLI")]
+        if bundled_cli:
+            details[0] = "Bundled CLI" if details[0]=="CLI" else "Bundled CLI · "+details[0]
+        if not a["user"] and "Account unknown" not in details[0]:
+            details.append("Account unknown")
+        if not a["plan"] and name!="agy":
+            details.append("Plan unknown")
+        a["note"] = " · ".join(details)
+    return a
 
-with ThreadPoolExecutor() as pool:
-    rows = [a for a in pool.map(probe,config.get("sources",["codex","claude","agy"])) if a]
-for a in rows:
-    if a["provider"]=="agy":
-        a.update(plan=config.get("agy") or "", user=config.get("agyAccount") or "")
-    if a["provider"]=="Go":
-        a["user"]=config.get("goAccount") or "OpenCode Go"
-for filename in config.get("snapshots",[]):
+def discover(name):
+    if name=="openusage":
+        try:
+            return openusage()
+        except errors as exc:
+            return [account("OpenUsage",warning=failure(exc))]
+    if name=="claude" and config.get("claudeFile"):
+        try:
+            return [claude_file(pathlib.Path(config["claudeFile"]).expanduser())]
+        except errors as exc:
+            return [dict(account("Claude",warning=failure(exc)),native=True)]
+
+    cli,helper = command(name),bundled(name)
+    if cli and helper and os.path.realpath(cli)==os.path.realpath(helper):
+        helper = None
+    rows = []
+    allow_file = name=="claude"
+    for binary in ([cli,helper] if cli and helper else [cli or helper]):
+        a = probe(name,binary,helper is not None and binary==helper)
+        if not a:
+            continue
+        if readings(a) or a.get("warning") in ("Signed out","No subscription","Account changed"):
+            allow_file = False
+        if not rows or a["localId"] and a["localId"]!=rows[0]["localId"]:
+            rows.append(a)
+        elif readings(a) and not readings(rows[0]):
+            rows[0] = a
+    if allow_file:
+        path = home/".cache/claude-statusline/rate-limits.json"
+        try:
+            if path.is_file():
+                saved = claude_file(path)
+                if not rows or readings(saved):
+                    return [saved]
+        except errors:
+            if not rows:
+                return [account("Claude",warning="Invalid file")]
+    return rows
+
+settings = config.get("sources",{})
+sources = (*providers,"openusage")
+if not isinstance(settings,dict) or any(not isinstance(v,bool) or k!="auto" and k not in sources
+                                        for k,v in settings.items()):
+    print(json.dumps(dict(rows=[account("Source",warning="Invalid sources")])))
+    sys.exit()
+overrides = {"minimax":"mmx","minimax-cn":"mmx","cursor-api":"cursor","devin-api":"devin"}
+replaced = {cli for api,cli in overrides.items() if settings.get(api)}
+automatic = clients.keys()-replaced if settings.get("auto",True) else set()
+selected = [name for name in sources if settings.get(name,name in automatic)]
+grok_cli = cursor_cli = None
+if "grok" in selected or "cursor" in selected:
+    grok_cli = executable("grok")
+    for alias in ("cursor-agent","agent","agent-host"):
+        path = executable(alias)
+        if not path:
+            continue
+        real = pathlib.Path(path).resolve()
+        if (real.name in ("grok","agent-host") or real.name.startswith("agent-host-")
+                or grok_cli and str(real)==os.path.realpath(grok_cli)):
+            grok_cli = grok_cli or path
+        elif alias=="cursor-agent" or "cursor-agent" in real.parts:
+            cursor_cli = cursor_cli or path
+with ThreadPoolExecutor(max_workers=8) as pool:
+    rows = [row for batch in pool.map(discover,selected) for row in batch]
+preferred = {match_id(a):a for a in rows if a.get("native") and match_id(a) and not a.get("stale") and readings(a)}
+for filename in dict.fromkeys(config.get("snapshots",[])):
     try:
         path = pathlib.Path(filename).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError()
         data = json.loads(path.read_text())
         for item in data if isinstance(data,list) else [data]:
             try:
-                rows.append(snapshot(item))
+                a = snapshot(item,filename)
+                if a:
+                    rows.append(a)
             except errors:
-                rows.append(dict(account("Import"),warning="Invalid export"))
+                rows.append(account("Import",warning="Invalid export"))
     except errors:
-        rows.append(dict(account("Import"),warning="Unavailable"))
+        rows.append(account("Import",warning="Unavailable"))
 print(json.dumps(dict(rows=rows)))
 ]=]
 
@@ -279,16 +1189,26 @@ print(json.dumps(dict(rows=rows)))
 local peer = [=[
 import json, subprocess, sys
 cmd = ["rex","--autostart=false","-S",sys.argv[1]]
-sessions = json.loads(subprocess.check_output(cmd+["--timeout","4s","ls","--json"]))["sessions"]
-if not sessions:
-    print(json.dumps({"rows":[{"provider":"Host","warning":"No session"}]}))
+def stop(reason):
+    print(json.dumps({"rows":[{"provider":"Host","warning":reason}]}))
     sys.exit()
-result = subprocess.check_output(cmd+["--timeout","16s","do","-s",sessions[0]["session_id"],"--json","--args","-","-e",
+def request(args, reason, **kwargs):
+    result = subprocess.run(cmd+args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,**kwargs)
+    if result.returncode:
+        stop(reason)
+    return json.loads(result.stdout)
+sessions = request(["--timeout","4s","ls","--json"],"Offline")["sessions"]
+if not sessions:
+    stop("No session")
+run = request(["--timeout","16s","do","-s",sessions[0]["session_id"],"--json","--args","-","-e",
     'return assert(rex.exec.session({"python3","-c",rex.args.source,rex.args.config},{timeout=14}))'],
-    input=json.dumps(dict(source=sys.argv[2],config=sys.argv[3])).encode())
-run = json.loads(result)
-if run["ok"]:
-    print(run["output"])
+    "Unavailable",input=json.dumps(dict(source=sys.argv[2],config=sys.argv[3])).encode())
+if not run["ok"]:
+    stop("Timed out" if run.get("timed_out") else "Unavailable")
+try:
+    print(json.dumps(json.loads(run["output"])))
+except ValueError:
+    stop("Unavailable")
 ]=]
 
 local Usage = rex.block_type{ name = flavor, title = "Usage" }
@@ -296,8 +1216,14 @@ local bold = rex.tui.style{ bold = true }
 local dim = rex.tui.style{ dim = true }
 local plans = { promax = "Pro Max", pro = "Pro", plus = "Plus", max_20x = "Ultra", ultra = "Ultra" }
 
-local function read(job)
-  local result = job and job:wait()
+local function read(job, onSlow)
+  if not job then return end
+  -- Batch nearby replies without waiting for a sleeping Mac.
+  local result,err=job:wait(onSlow and 0.4 or nil)
+  if err=="timeout" and onSlow then
+    onSlow()
+    result=job:wait()
+  end
   if not (result and result.ok) then return end
   local ok, data = pcall(rex.json.decode, result.stdout)
   if ok and type(data) == "table" then return data end
@@ -319,7 +1245,7 @@ local function newer(m, old)
 end
 
 local function overview(rows)
-  local lines, models = {}, false
+  local lines, models, otherWindows = {}, false, false
   for i,r in ipairs(rows) do
     if i>1 and rows[i-1].provider~=r.provider then table.insert(lines,false) end
     r.models=#r.groups>1 or (#r.groups==1 and r.groups[1].name~="")
@@ -327,29 +1253,30 @@ local function overview(rows)
     r.start=#lines+1
     local function add(title, short, week, other)
       local oldest
-      for _,m in pairs({short,week,other}) do
-        oldest=math.min(oldest or m.observed,m.observed)
+      local meters={short,week,other}
+      for j=1,3 do
+        local m=meters[j]
+        if m then
+          table.insert(r.meters,m)
+          if m.stale then r.stale=true end
+          oldest=math.min(oldest or m.observed,m.observed)
+        end
       end
-      table.insert(lines,{i=i, title=title, short=short, week=week, other=other, observed=oldest})
+      table.insert(lines,{i=i, title=title, short=short, week=week, other=other, observed=oldest or r.observed})
     end
-    if #r.groups==0 then add(r.warning or "—") end
+    if #r.groups==0 then add(r.warning) end
     for _,g in ipairs(r.groups) do
       local title = r.models and groupName(g.name) or ""
-      if g.windows["5h"] then table.insert(r.meters,g.windows["5h"]) end
-      if g.windows.Week then table.insert(r.meters,g.windows.Week) end
-      if g.windows["5h"] or g.windows.Week then add(title,g.windows["5h"],g.windows.Week) end
+      local short,week=g.windows["5h"],g.windows.Week
+      if short or week then add(title,short,week) end
       for _,label in ipairs(g.other) do
-        table.insert(r.meters,g.windows[label])
+        otherWindows=true
         add(title,nil,nil,g.windows[label])
       end
     end
-    for _,m in ipairs(r.meters) do
-      if m.stale then r.stale=true end
-    end
-    if r.stale then r.warning=r.warning and "Last known · "..r.warning or "Last known" end
     r.finish=#lines
   end
-  return lines, models
+  return lines, models, otherWindows
 end
 
 local function rebuild(self)
@@ -359,7 +1286,8 @@ local function rebuild(self)
     if self.filter == 0 or self.filter == i then
       local data = host.data and host.data.rows
       if not data or not data[1] then
-        data = {{ provider = "Host", warning = host.pending and "Reading…" or data and "No sources" or "Offline" }}
+        data = {{ provider = "Host", warning = host.pending and "Reading…" or data and "No supported sources"
+                  or i==1 and "Unavailable" or "Offline" }}
       end
       local seen = {}
       for _, a in ipairs(data) do
@@ -382,7 +1310,12 @@ local function rebuild(self)
         end
         if not r.observed or (a.observed or 0)>r.observed then
           r.source, r.warning, r.stale = host.name, a.warning, a.stale
+          r.note, r.expires = a.note, a.expires
           r.plan = plans[a.plan] or a.plan or ""
+          if a.native and a.provider=="agy" and r.plan=="" and a.note then
+            r.plan = host.config.agy or ""
+            r.note = a.note .. (r.plan=="" and " · Plan unknown" or " · Plan set manually")
+          end
           r.extras, r.observed = a.extras or {}, a.observed or 0
         end
 
@@ -405,7 +1338,19 @@ local function rebuild(self)
     if a.provider == b.provider then return a.position < b.position end
     return order[a.provider] < order[b.provider]
   end)
-  self.lines,self.models=overview(rows)
+  local labels={}
+  for _,r in ipairs(rows) do
+    local key=table.concat({r.provider,r.host,r.label},"\n")
+    local same=labels[key]
+    if same then
+      if same.count==1 then same.first.label="1 "..same.first.label end
+      same.count=same.count+1
+      r.label=same.count.." "..r.label
+    else
+      labels[key]={count=1,first=r}
+    end
+  end
+  self.lines,self.models,self.otherWindows=overview(rows)
   self.rows, self.selected = rows, 1
   if previous then
     for i,r in ipairs(rows) do
@@ -415,17 +1360,13 @@ local function rebuild(self)
   end
 end
 
-local function later(self,seconds,fn)
-  if rex.after then rex.after(seconds,fn) else self:after(seconds,fn) end
-end
-
 local function refresh(self)
   if self.loading then return end
   if (self.nextRead or 0)>os.time() then
     if self.waiting then return end
     local function tick()
       self.waiting=math.max(0,self.nextRead-os.time())
-      if self.waiting>0 then later(self,1,tick) else self.waiting=nil end
+      if self.waiting>0 then self:after(1,tick) else self.waiting=nil end
       self:redraw()
     end
     tick()
@@ -434,20 +1375,29 @@ local function refresh(self)
   self.notice=nil
   self.loading = true
   local function fetch()
+    if not self.loading then return end
     local opts = { timeout=22, stderr=false, env={ PATH=rex.exec.login_path() } }
-    local jobs = {}
     for i,host in ipairs(self.hosts) do
-      local config = rex.json.encode(host.config)
+      local c=host.config
+      local config = rex.json.encode{sources=c.sources,snapshots=c.snapshots,claudeFile=c.claudeFile,
+                                     refresh=self.nextRead~=nil}
       local cmd = i==1 and {"python3","-c",collect,config} or {"python3","-c",peer,host.name,collect,config}
       host.pending = true
-      jobs[i] = rex.exec.start(cmd,opts)
+      host.job = rex.exec.start(cmd,opts)
     end
     local before=self.rows[self.selected]
-    for i,host in ipairs(self.hosts) do
-      host.data,host.pending=read(jobs[i]),false
-      rebuild(self)
-      if i<#self.hosts then self:redraw() end
+    local function showPartial()
+      if self.loading then
+        rebuild(self)
+        self:redraw()
+      end
     end
+    for i,host in ipairs(self.hosts) do
+      local data=read(host.job,i>1 and showPartial)
+      if not self.loading then return end
+      host.data,host.pending,host.job=data,false,nil
+    end
+    rebuild(self)
     local after=self.rows[self.selected]
     if before and after and before.id==after.id and #after.meters>0 and
         #before.meters==#after.meters and after.observed<=before.observed then
@@ -464,14 +1414,29 @@ local function refresh(self)
     self.loading, self.nextRead = false, os.time()+10
     self:redraw()
   end
-  later(self,0,fetch)
+  if rex.after then rex.after(0,fetch) else self:after(0,fetch) end
+end
+
+-- A plugin timer can outlive its panel and hold up a newly opened one.
+function Usage:close()
+  self.loading=false
+  for _,host in ipairs(self.hosts) do
+    if host.job then host.job:kill() end
+  end
 end
 
 function Usage:create()
   local o = self.options
   self.aliases = o.aliases or {}
-  self.hosts = {{ name=o.device or "Local", config={ agy=o.agy, agyAccount=o.agyAccount, goAccount=o.goAccount, sources=o.sources, snapshots=o.snapshots, claudeFile=o.claudeFile } }}
-  for _,host in ipairs(o.peers or {}) do table.insert(self.hosts,{name=host.name,config=host}) end
+  local panelHost = {name=o.device or "Local",config=o}
+  local peerNames = {}
+  self.hosts = {panelHost}
+  for _,host in ipairs(o.peers or {}) do
+    if type(host)=="string" then host={name=host} end
+    peerNames[host.name] = true
+    table.insert(self.hosts,{name=host.name,config=host})
+  end
+  while peerNames[panelHost.name] do panelHost.name = "Local · "..panelHost.name end
   self.lines, self.rows, self.filter, self.selected, self.offset = {},{},0,1,0
   self:every(30,function() self:redraw() end)
   refresh(self)
@@ -488,36 +1453,56 @@ local function inspect(self,i)
   if self.rows[i] then self.selected,self.detail,self.offset=i,true,0 end
 end
 
-local function move(self,step)
+local function move(self,step,scroll)
   if self.detail then
     self.offset=math.min(self.maxOffset or 0,math.max(0,self.offset+step))
-  else
-    self.notice=nil
-    self.selected=math.max(1,math.min(#self.rows,self.selected+step))
+    return
   end
+  local row=self.rows[self.selected]
+  if not row or not self.space then return end
+  self.notice=nil
+  local first,space=self.first,self.space
+  if scroll or step<0 and row.start<first or step>0 and row.finish>=first+space then
+    first=math.max(1,math.min(#self.lines-space+1,first+step))
+    if not self.lines[first] then first=first+(step>0 and 1 or -1) end
+    local last=first+space-1
+    if row.finish<first then
+      self.selected=self.lines[first].i
+    elseif row.start>last then
+      self.selected=(self.lines[last] or self.lines[last-1]).i
+    end
+    self.first=first
+    return
+  end
+  if #self.rows==1 then return end
+  self.selected=(self.selected-1+step)%#self.rows+1
+  row=self.rows[self.selected]
+  if self.selected==1 and step>0 then self.first=1
+  elseif self.selected==#self.rows and step<0 then self.first=math.max(1,#self.lines-space+1)
+  elseif step>0 then self.first=math.max(first,math.min(row.start,row.finish-space+1))
+  else self.first=math.min(first,math.max(row.start,row.finish-space+1)) end
 end
 
-function Usage.keys:up() move(self,-1) end
-function Usage.keys:down() move(self,1) end
-function Usage.keys:tab()
-  if #self.hosts>1 then choose(self,(self.filter+1)%(#self.hosts+1)) end
+local function press(self,key)
+  if key=="up" then move(self,-1)
+  elseif key=="down" then move(self,1)
+  elseif key=="pageup" or key=="pagedown" then
+    if self.space then move(self,key=="pageup" and -self.space or self.space,true) end
+  elseif key=="tab" and #self.hosts>1 then choose(self,(self.filter+1)%(#self.hosts+1))
+  elseif key=="right" or key=="enter" then
+    if not self.detail then inspect(self,self.selected) end
+  elseif key=="q" or (key=="esc" and not self.detail) then self:close()
+  elseif key=="left" or key=="esc" then self.detail=false
+  elseif key=="r" then refresh(self) end
 end
-function Usage.keys:enter()
-  if not self.detail then inspect(self,self.selected) end
+
+function Usage:key(e)
+  press(self,e.key)
 end
-function Usage.keys:q() self:close() end
-function Usage.keys:escape()
-  if self.detail then self.detail=false else self:close() end
-end
-Usage.keys.right = Usage.keys.enter
-function Usage.keys:left()
-  self.detail=false
-end
-Usage.keys.r = refresh
 
 function Usage.on:mouse(e)
   if e.kind=="wheel" and e.dy~=0 then
-    move(self,e.dy>0 and 1 or -1)
+    move(self,e.dy,true)
   elseif e.kind=="press" and e.button=="left" then
     for _,hit in ipairs(self.hits) do
       if e.y==hit.y and e.x>=hit.x and e.x<hit.stop then hit.run(self,hit.arg) return end
@@ -548,10 +1533,10 @@ local width, clip = rex.text.width, rex.text.truncate
 local low = rex.tui.style{fg=3,bold=true}
 local empty = rex.tui.style{fg=1,bold=true}
 
-local shade = "#394153"
+local shade = { light="#dce6f4", dark="#394153" }
 local selected = rex.tui.style{bg=shade}
 local highlight = {
-  [dim]=rex.tui.style{bg=shade,fg="#b8becb"},
+  [dim]=rex.tui.style{bg=shade,fg={light="#475569",dark="#b8becb"}},
   [low]=rex.tui.style{bg=shade,fg=3,bold=true},
   [empty]=rex.tui.style{bg=shade,fg=1,bold=true},
 }
@@ -560,9 +1545,9 @@ function Usage:draw(s)
   self.hits={}
   local w,h = math.min(s.width-4,82),math.min(s.height,19)
   local narrow=w<79
-  if not self.models then w=math.min(w,74) end
   local left,top = math.floor((s.width-w)/2)+1,math.floor((s.height-h)/2)
-  if w<53 or h<12 then s:print(1,1,"Enlarge pane · Q Close") return end
+  if w<34 or h<12 then s:print(1,1,"Enlarge pane · Q Close") return end
+  local small=w<53
   local shaded
   local function put(x,y,value,style)
     if x>=0 and x<w then
@@ -575,18 +1560,30 @@ function Usage:draw(s)
   local function hit(x,y,len,fn,arg)
     table.insert(self.hits,{x=x+left,y=y+top,stop=x+left+len,run=fn,arg=arg})
   end
-  local function meter(x,y,m)
+  local function meter(x,y,m,window)
+    if window then
+      if not m then return end
+      right(x-5,y,window,dim)
+    end
     if not m or expired(m) then return right(x,y,"—",dim) end
     local left=math.floor(m.left)
     local label=left==0 and m.left>0 and "<1%" or left.."%"
     right(x,y,label,left<=5 and empty or left<=20 and low or nil)
   end
   local row=self.rows[self.selected]
+  local warning=row and row.warning
+  if row and (row.stale or row.expires and row.expires>0 and row.expires<=os.time()) then
+    warning=warning and "Last known · "..warning or "Last known"
+  end
+  local footer=row and (warning or self.notice)
   local divider=string.rep("─",w)
   put(0,5,divider,dim)
   local space=h-10
   local last=h-1
   if self.detail and row then
+    local compact=w<72
+    if compact then space=math.floor(space/2) end
+    self.space=space
     local lines={}
     local origin, mixed
     local function add(item,host)
@@ -596,40 +1593,59 @@ function Usage:draw(s)
     end
     for _,m in ipairs(row.meters) do add(m,m.source) end
     for _,e in ipairs(row.extras) do
-      if tonumber(e.value)~=0 and (e.expires==0 or e.expires>os.time()) then
-        if #lines==#row.meters and #lines>0 then table.insert(lines,false) end
+      if e.expires==0 or e.expires>os.time() then
+        if not compact and #lines==#row.meters and #lines>0 then table.insert(lines,false) end
         add(e,row.source)
       end
     end
-    put(1,2,row.provider,bold)
+    local title=clip(row.provider,math.floor(w/2))
     local plan=row.plan
-    if origin and not mixed then plan=plan=="" and origin or plan.." · "..origin end
-    plan=clip(plan,math.max(0,w-width(row.provider)-24))
-    put(3+width(row.provider),2,plan,dim)
+    origin=origin or row.host
+    if not mixed then plan=plan=="" and origin or plan.." · "..origin end
+    if row.note then plan=plan=="" and row.note or plan.." · "..row.note end
     local identity=row.alias and row.user~="" and row.alias.."  ·  "..row.user or row.alias or row.user
-    right(w-1,2,clip(identity,math.max(0,w-6-width(row.provider..plan))))
+    local split=identity~="" and width(title..plan..identity)+6>w
+    put(1,split and 1 or 2,title,bold)
+    put(3+width(title),split and 1 or 2,clip(plan,w-width(title)-4),dim)
+    if split then put(1,2,clip(identity,w-2))
+    elseif identity~="" then right(w-1,2,identity) end
     self.maxOffset=math.max(0,#lines-space)
     self.offset=math.min(self.offset,self.maxOffset)
-    local compact=w<72
-    local models=row.models
-    local amount=compact and w-15 or math.max(40,w-36)
+    local models=row.models and not compact
+    local amount=compact and w-1 or math.max(40,w-36)
     local source=models and math.min(17,amount-23) or 1
-    local col=mixed and math.min(source+14,amount-12) or models and 19 or 1
-    if not mixed and not models then amount=math.floor((w-13)/2) end
+    local col=mixed and not compact and math.min(source+14,amount-12) or models and 19 or 1
+    if not mixed and not models and not compact then amount=math.floor((w-13)/2) end
     local resets=math.floor((amount+w-24)/2)
     if models then put(1,4,"Model",dim) end
-    if mixed then put(source,4,"Source",dim) end
+    if mixed and not compact then put(source,4,"Source",dim) end
     put(col,4,"Window",dim)
     right(amount,4,"Left",dim)
-    if not compact then put(resets,4,"Resets",dim) end
-    put(w-13,4,"Updated",dim)
-    if #lines==0 then put(1,6,row.warning or "No readings",dim) end
+    if not compact then
+      put(resets,4,"Resets",dim)
+      put(w-13,4,"Updated",dim)
+    end
+    if #lines==0 then put(1,6,warning or "No readings",dim) end
     local lastLine=math.min(#lines,self.offset+space)
     for i=self.offset+1,lastLine do
       local item=lines[i]
-      local y=5+i-self.offset
+      local y=6+(i-self.offset-1)*(compact and 2 or 1)
       if not item then
         if i>self.offset+1 then put(0,y,divider,dim) end
+      elseif compact then
+        local host=item.source or row.source
+        local group=item.group and item.group~="" and groupName(item.group).." · " or ""
+        local name=group..(item.window or item.label)
+        if mixed then name=host.." · "..name end
+        local value=item.value or ""
+        put(1,y,clip(name,math.max(0,w-3-math.max(4,width(value)))))
+        if item.window then meter(amount,y,item) else right(amount,y,value) end
+        local reset=item.window and (expired(item) and "Ended" or date(item.reset)) or date(item.expires)
+        if item.partial or item.summary and item.expires==0 then reset="Unknown" end
+        if item.summary and item.expires>0 then reset="Next "..reset end
+        if item.label=="Banked resets" and reset=="—" then reset="No expiry" end
+        put(1,y+1,(small and "" or item.window and "Reset " or "Exp. ")..reset,dim)
+        right(w-1,y+1,(small and "At " or "Updated ")..date(item.observed or row.observed),dim)
       elseif item.window then
         if models and (i==self.offset+1 or lines[i-1].group~=item.group) then
           put(1,y,clip(groupName(item.group),(mixed and source or col)-2))
@@ -637,25 +1653,29 @@ function Usage:draw(s)
         if mixed then put(source,y,clip(item.source,col-source-1),dim) end
         put(col,y,clip(item.window,amount-col-5),dim)
         meter(amount,y,item)
-        if not compact then put(resets,y,expired(item) and "Ended" or date(item.reset),dim) end
+        put(resets,y,expired(item) and "Ended" or date(item.reset),dim)
         put(w-13,y,date(item.observed),dim)
       else
-        put(models and 1 or col,y,item.label,dim)
-        local available = models and (mixed and amount-col or amount-15) or amount-col-width(item.label)-1
-        right(amount,y,width(item.value)>available and "…" or item.value)
+        local start=mixed and not models and col or 1
+        local limit=mixed and models and source or amount-width(item.value)
+        put(start,y,clip(item.label,math.max(0,limit-start-1)),dim)
+        right(amount,y,width(item.value)>amount-col and "…" or item.value)
         local expiry
         if item.expires>0 then
-          expiry=(compact and "" or item.summary and "Next expiry " or "Expires ")..date(item.expires)
-        elseif item.partial or item.summary then expiry=compact and "Unknown" or "Expiry unknown"
+          expiry=(item.summary and "Next expiry " or "Expires ")..date(item.expires)
+        elseif item.partial or item.summary then expiry="Expiry unknown"
         elseif item.label=="Banked resets" then expiry="No expiry" end
         if mixed then put(source,y,clip(row.source,col-source-1),dim) end
-        if expiry then right(w-1,y,expiry,dim) end
+        right(w-1,y,expiry or date(row.observed),dim)
       end
     end
-    if row.warning or self.notice then right(w-1,h-3,row.warning or self.notice,dim) end
+    if #lines==0 then footer=nil end
     if self.maxOffset>0 then right(w-1,last,lastLine.."/"..#lines,dim) end
   else
-    if #self.hosts>1 then
+    if small or #self.hosts==1 then
+      local host=self.hosts[self.filter] or (#self.hosts==1 and self.hosts[1])
+      put(1,2,clip(host and host.name or "All hosts",w-15),bold)
+    else
       local x=1
       local function tab(i,label)
         put(x,2,label,i==self.filter and bold or dim)
@@ -664,41 +1684,48 @@ function Usage:draw(s)
       end
       tab(0,"All hosts")
       local endX=w-15
-      local start=1
-      local size=0
-      for i=1,self.filter do
-        size=size+width(clip(self.hosts[i].name,endX-22))+4
-        while size>endX-19 and start<i do
-          size=size-width(clip(self.hosts[start].name,endX-22))-4
-          start=start+1
-        end
+      local labels={}
+      for i,host in ipairs(self.hosts) do labels[i]=clip(host.name,endX-22) end
+      local start=math.max(1,self.filter)
+      local size=width(labels[start])+4
+      while start>1 and size+width(labels[start-1])+4<=endX-19 do
+        start=start-1
+        size=size+width(labels[start])+4
       end
       if start>1 then tab(start-1,"‹") end
       for i=start,#self.hosts do
-        local label=clip(self.hosts[i].name,endX-22)
+        local label=labels[i]
         if x+width(label)>endX-2 then tab(i,"›") break end
         tab(i,label)
       end
-    else put(1,2,clip(self.hosts[1].name,w-15),bold) end
-    if self.loading then right(w-1,2,"Refreshing…",dim) end
+    end
     local lines=self.lines
     local edge=narrow and w-1 or w-11
     local accountX=9
-    local planX=self.models and 18 or 20
-    local hostX=narrow and 18 or planX+10
-    local hideHost=self.models and w<64
-    local quotaX=hideHost and hostX or hostX+10
+    local planX=19
+    local shortAccount=self.models and self.otherWindows and w<40
+    local hostX=shortAccount and 14 or narrow and 18 or planX+10
+    local hideHost=small or self.models and w<64
+    local quotaX=hideHost and hostX or hostX+13
     put(1,4,"Agent",dim)
-    put(accountX,4,"Account",dim)
+    put(accountX,4,shortAccount and "Acct" or "Account",dim)
     if not narrow then put(planX,4,"Plan",dim) end
     if not hideHost then put(hostX,4,"Host",dim) end
-    if self.models then put(quotaX,4,"Model",dim) end
-    right(edge-11,4,"5h left",dim)
-    right(edge,4,"Week left",dim)
+    local gap=small and (self.otherWindows and 8 or 6) or 11
+    local modelWidth=edge-gap-quotaX-(self.otherWindows and 8 or 5)
+    if self.models and modelWidth>=5 then put(quotaX,4,"Model",dim) end
+    if self.otherWindows then
+      right(edge-(small and 3 or 5),4,"Remaining",dim)
+    else
+      right(edge-gap,4,small and "5h" or "5h left",dim)
+      right(edge,4,small and "Week" or "Week left",dim)
+    end
     if not narrow then right(w-1,4,"Updated",dim) end
     local first=math.min(self.first or 1,math.max(1,#lines-space+1))
-    if row then first=math.min(row.start,math.max(first,row.finish-space+1)) end
-    self.first=first
+    if row and row.start>=first+space then first=row.start-space+1 end
+    if row and row.finish<first then first=row.finish end
+    if row and not lines[first] then first=first+1 end
+    self.first,self.space=first,space
     for j=first,math.min(#lines,first+space-1) do
       local l=lines[j]
       local y=6+j-first
@@ -710,18 +1737,23 @@ function Usage:draw(s)
           put(1,y,clip(r.provider,7))
           put(accountX,y,clip(r.label,(narrow and hostX or planX)-accountX-1))
           if not narrow then put(planX,y,clip(r.plan,8),dim) end
-          if not hideHost then put(hostX,y,clip(r.host,9),dim) end
+          if not hideHost then put(hostX,y,clip(r.host,11),dim) end
         end
         if #r.groups==0 then
-          put(quotaX,y,clip(l.title,edge-quotaX),dim)
+          local title=l.title
+          if not title then
+            for _,e in ipairs(r.extras) do
+              if e.expires==0 or e.expires>os.time() then title=e.label.." · "..e.value break end
+            end
+          end
+          put(quotaX,y,clip(title or "—",edge-quotaX),dim)
         else
-          if l.title~="" then put(quotaX,y,clip(l.title,edge-quotaX-19)) end
+          if l.title~="" and modelWidth>0 then put(quotaX,y,clip(l.title,modelWidth)) end
           if l.other then
-            right(edge-7,y,clip(l.other.window,10),dim)
-            meter(edge,y,l.other)
+            meter(edge,y,l.other,clip(l.other.window,small and 10 or 12))
           else
-            meter(edge-11,y,l.short)
-            meter(edge,y,l.week)
+            meter(edge-gap,y,l.short,self.otherWindows and "5h")
+            meter(edge,y,l.week,self.otherWindows and (small and "Wk" or "Week"))
           end
         end
         if not narrow then right(w-1,y,age(l.observed),dim) end
@@ -733,13 +1765,13 @@ function Usage:draw(s)
     end
     if not row then put(1,6,"Reading quotas…",dim) end
     if row then
+      if #row.groups==0 and row.warning==footer then footer=nil end
       local nextLimit
       for _,m in ipairs(row.meters) do
         if m.reset>0 and not expired(m) and (not nextLimit or m.left<nextLimit.left or
           (m.left==nextLimit.left and m.reset<nextLimit.reset)) then nextLimit=m end
       end
-      if row.warning or self.notice then right(w-1,h-3,clip(row.warning or self.notice,w-2),dim)
-      elseif nextLimit then
+      if nextLimit and not footer then
         local group=nextLimit.group=="" and "" or groupName(nextLimit.group).." · "
         local label=nextLimit.window=="Week" and "Weekly" or nextLimit.window
         local when=date(nextLimit.reset)
@@ -751,23 +1783,27 @@ function Usage:draw(s)
         if x+width(suffix)<w then put(x,h-3,suffix,dim) end
       end
     end
-    if #lines>space then right(w-1,last,self.selected.."/"..#self.rows,dim) end
+    if #lines>space and not small then right(w-1,last,self.selected.."/"..#self.rows,dim) end
   end
+  if footer then right(w-1,h-3,clip(footer,w-2),dim) end
   local x=1
-  local function hint(key,label,fn)
+  local function hint(key,label,action,space)
+    local length=width(key)+1+(space or width(label))
     put(x,last,key,bold)
     put(x+width(key)+1,last,label,dim)
-    if fn then hit(x,last,width(key..label)+1,fn) end
-    x=x+width(key..label)+(narrow and 3 or 5)
+    if action then hit(x,last,length,press,action) end
+    x=x+length+(narrow and 2 or 4)
   end
   if self.detail then
-    hint("←","Back",Usage.keys.left)
+    hint("←","Back","left")
     if self.maxOffset>0 and not narrow then hint("↑↓","Scroll") end
   else
     if not narrow then hint("↑↓","Select") end
-    if #self.hosts>1 then hint("Tab","Host",Usage.keys.tab) end
-    hint("→","Details",Usage.keys.right)
+    if #self.hosts>1 then hint("Tab","Host","tab") end
+    hint("→",small and "View" or "Details","right")
   end
-  hint("R",self.loading and "Reading" or self.waiting and self.waiting.."s" or "Refresh",refresh)
-  hint("Q","Close",Usage.keys.q)
+  local refresh=small and "All" or "Refresh all"
+  local status=self.loading and row and (small and "…" or "Refreshing…") or self.waiting and self.waiting.."s"
+  hint("R",status or refresh,"r",width(refresh))
+  hint("Q",small and "Quit" or "Close","q")
 end

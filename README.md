@@ -1,50 +1,50 @@
 # Rex Plugins
 
-For [Rex](https://www.superlogical.com/rex) on macOS. [Confirm before closing an idle agent](#confirm_close), [quote a selection](#quote_selection) or [check quotas](#usage).
+Each plugin adds actions to the [Rex](https://www.superlogical.com/rex) Command Palette on macOS without changing your shortcuts.
 
 ## Install
 
-Install on the Mac where you press the keys. Clone the repository beside your Rex `init.lua` (usually in `~/.config/rex`).
+Install on the Mac where you use Rex, even for remote panes. Clone the repository beside your Rex `init.lua` (usually in `~/.config/rex`).
 
 ```sh
 git clone https://github.com/Entwining/rex-plugins.git ~/.config/rex/rex-plugins
 ```
 
-Or download just one plugin beside `init.lua`.
+Or download one Lua file beside `init.lua`. Replace `quote_selection` with the plugin name in both places.
 
 ```sh
 curl -fL --create-dirs -o ~/.config/rex/quote_selection.lua https://raw.githubusercontent.com/Entwining/rex-plugins/main/quote_selection.lua
 ```
 
-Add the snippets you want to `init.lua`. For a single file, omit `rex-plugins.` from the module name, as in `require("quote_selection")`.
+In `init.lua`, paste the snippets for the [plugins](#plugins) you want. For a single file, drop the `rex-plugins.` prefix, as in `require("quote_selection")`. Uncomment `rex.bind` lines to enable shortcuts.
 
-Run `rex config reload`, then press ⇧⌘P and search for the action title below. Skip the `rex.bind` lines to use the command palette alone. After a pull or a fresh download, reload again.
+Run `rex config reload` after installing or updating. Press ⇧⌘P and search for an action by name.
 
 ## Plugins
 
 ### `confirm_close`
 
-**Close Pane with Confirmation** and **Close Tab with Confirmation** [ask before closing an idle agent or pager](https://github.com/Entwining/rex-plugins/issues/1). An idle shell closes immediately.
+**Close Pane with Confirmation** and **Close Tab with Confirmation** [ask before closing a running program](https://github.com/Entwining/rex-plugins/issues/1), even an agent waiting at its prompt or a `git log` pager. An idle login shell closes immediately.
 
 ```lua
 require("rex-plugins.confirm_close")
-rex.bind("ctrl+cmd+w", "confirm_close")
-rex.bind("ctrl+alt+cmd+w", "confirm_close_tab")
+-- rex.bind("ctrl+cmd+w", "confirm_close")
+-- rex.bind("ctrl+alt+cmd+w", "confirm_close_tab")
 ```
 
-To put confirmation on the [standard close shortcuts](https://www.superlogical.com/rex/docs/reference/mac-actions), remove `ctrl+` from both bindings. This replaces Rex’s ⌘W and ⌥⌘W actions.
+To replace Rex’s [standard close shortcuts](https://www.superlogical.com/rex/docs/reference/mac-actions) (⌘W for a pane and ⌥⌘W for a tab), remove `ctrl+` from both bindings. Close buttons and menus keep their usual behavior.
 
-When the last tab closes, detached programs get their own tabs. Undo Close (⇧⌘T) can restore the last pane within Rex’s undo time limit.
+When you close the last tab with these actions, each live detached pane opens in its own tab. Undo Close (⇧⌘T) can restore the last pane within Rex’s undo time limit.
 
 Requires Rex 1.0.1-preview.1 or later.
 
 ### `quote_selection`
 
-**Quote Selection into Prompt** [inserts selected text as a Markdown quote](https://github.com/Entwining/rex-plugins/issues/2) in Claude Code, Codex or Pi. Type your reply below it.
+Select text in a Claude Code, Codex or Pi pane. **Quote Selection into Prompt** [inserts it as a Markdown quote](https://github.com/Entwining/rex-plugins/issues/2) in your draft and leaves room for your reply below.
 
 ```lua
 require("rex-plugins.quote_selection")
-rex.bind("shift+cmd+r", "quote_selection")
+-- rex.bind("shift+cmd+r", "quote_selection")
 ```
 
 Fullscreen Pi also needs [`quote-selection.ts` from Pi Extensions](https://github.com/Entwining/pi-extensions/blob/08b22c85645e5822ad8b4d4fce030f7594e7fab5/docs/usage.md#quote-selection).
@@ -53,13 +53,15 @@ Requires Rex 1.0.1-preview.1 or later and Rex Server 1.0.2-preview.1 or later on
 
 ### `usage`
 
-In a local Rex session, use **Show Agent Usage** to check remaining quotas and reset times for Codex, Claude Code and Antigravity. [Configure Claude Code, OpenCode Go, account names and other Macs](docs/usage.md) as needed.
+In a local Rex session, choose **Show Agent Usage** to see how much quota you have left and when it resets. Usage checks [supported clients](docs/usage.md#automatic-discovery) such as Codex, Claude Code, Antigravity and GitHub Copilot with your existing logins.
 
 ```lua
 local usage = require("rex-plugins.usage")
-rex.bind("ctrl+cmd+u", "usage")
+-- rex.bind("ctrl+cmd+u", "usage")
 ```
 
-Press → or Enter for details and ← or Esc to go back. Esc closes the list. Q closes either view.
+Press → or Enter for details, ← or Esc to go back, R to refresh all accounts and Q to close. Running the action again returns to the same panel in that tab.
+
+To [compare accounts across Macs](docs/usage.md#other-macs-and-account-names), set `usage.peers = { "Mac Mini", "Studio" }` using names from `rex hosts`. Each Mac can also [query providers directly](docs/usage.md#direct-apis) or [read saved quotas](docs/usage.md#saved-readings).
 
 Requires [Rex Server 1.1.0-preview.2](https://www.superlogical.com/rex/changelog) or later on the Mac running the panel, Rex Server 1.0.2-preview.1 or later on peers and Python 3.9+ on each Mac.

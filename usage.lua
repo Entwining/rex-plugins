@@ -278,12 +278,12 @@ print(json.dumps(dict(rows=rows)))
 -- rex.exec runs on the caller. The session determines where the probe runs.
 local peer = [=[
 import json, subprocess, sys
-cmd = ["rex","--autostart=false","--timeout","16s","-S",sys.argv[1]]
-sessions = json.loads(subprocess.check_output(cmd+["ls","--json"]))["sessions"]
+cmd = ["rex","--autostart=false","-S",sys.argv[1]]
+sessions = json.loads(subprocess.check_output(cmd+["--timeout","4s","ls","--json"]))["sessions"]
 if not sessions:
     print(json.dumps({"rows":[{"provider":"Host","warning":"No session"}]}))
     sys.exit()
-result = subprocess.check_output(cmd+["do","-s",sessions[0]["session_id"],"--json","--args","-","-e",
+result = subprocess.check_output(cmd+["--timeout","16s","do","-s",sessions[0]["session_id"],"--json","--args","-","-e",
     'return assert(rex.exec.session({"python3","-c",rex.args.source,rex.args.config},{timeout=14}))'],
     input=json.dumps(dict(source=sys.argv[2],config=sys.argv[3])).encode())
 run = json.loads(result)
@@ -359,7 +359,7 @@ local function rebuild(self)
     if self.filter == 0 or self.filter == i then
       local data = host.data and host.data.rows
       if not data or not data[1] then
-        data = {{ provider = "Host", warning = data and "No sources" or "Offline" }}
+        data = {{ provider = "Host", warning = host.pending and "Reading…" or data and "No sources" or "Offline" }}
       end
       local seen = {}
       for _, a in ipairs(data) do
@@ -439,11 +439,15 @@ local function refresh(self)
     for i,host in ipairs(self.hosts) do
       local config = rex.json.encode(host.config)
       local cmd = i==1 and {"python3","-c",collect,config} or {"python3","-c",peer,host.name,collect,config}
+      host.pending = true
       jobs[i] = rex.exec.start(cmd,opts)
     end
-    for i,host in ipairs(self.hosts) do host.data=read(jobs[i]) end
     local before=self.rows[self.selected]
-    rebuild(self)
+    for i,host in ipairs(self.hosts) do
+      host.data,host.pending=read(jobs[i]),false
+      rebuild(self)
+      if i<#self.hosts then self:redraw() end
+    end
     local after=self.rows[self.selected]
     if before and after and before.id==after.id and #after.meters>0 and
         #before.meters==#after.meters and after.observed<=before.observed then
@@ -469,6 +473,7 @@ function Usage:create()
   self.hosts = {{ name=o.device or "Local", config={ agy=o.agy, agyAccount=o.agyAccount, goAccount=o.goAccount, sources=o.sources, snapshots=o.snapshots, claudeFile=o.claudeFile } }}
   for _,host in ipairs(o.peers or {}) do table.insert(self.hosts,{name=host.name,config=host}) end
   self.lines, self.rows, self.filter, self.selected, self.offset = {},{},0,1,0
+  self:every(30,function() self:redraw() end)
   refresh(self)
 end
 
@@ -640,10 +645,11 @@ function Usage:draw(s)
         right(amount,y,width(item.value)>available and "…" or item.value)
         local expiry
         if item.expires>0 then
-          expiry=(item.summary and "Next expiry " or "Expires ")..date(item.expires)
-        elseif item.partial or item.summary then expiry="Expiry unknown" end
+          expiry=(compact and "" or item.summary and "Next expiry " or "Expires ")..date(item.expires)
+        elseif item.partial or item.summary then expiry=compact and "Unknown" or "Expiry unknown"
+        elseif item.label=="Banked resets" then expiry="No expiry" end
         if mixed then put(source,y,clip(row.source,col-source-1),dim) end
-        if expiry then right(w-1,y,compact and (item.expires>0 and date(item.expires) or "Unknown") or expiry,dim) end
+        if expiry then right(w-1,y,expiry,dim) end
       end
     end
     if row.warning or self.notice then right(w-1,h-3,row.warning or self.notice,dim) end
@@ -706,13 +712,17 @@ function Usage:draw(s)
           if not narrow then put(planX,y,clip(r.plan,8),dim) end
           if not hideHost then put(hostX,y,clip(r.host,9),dim) end
         end
-        if l.title~="" then put(quotaX,y,clip(l.title,edge-quotaX-19)) end
-        if l.other then
-          right(edge-7,y,clip(l.other.window,10),dim)
-          meter(edge,y,l.other)
+        if #r.groups==0 then
+          put(quotaX,y,clip(l.title,edge-quotaX),dim)
         else
-          meter(edge-11,y,l.short)
-          meter(edge,y,l.week)
+          if l.title~="" then put(quotaX,y,clip(l.title,edge-quotaX-19)) end
+          if l.other then
+            right(edge-7,y,clip(l.other.window,10),dim)
+            meter(edge,y,l.other)
+          else
+            meter(edge-11,y,l.short)
+            meter(edge,y,l.week)
+          end
         end
         if not narrow then right(w-1,y,age(l.observed),dim) end
         shaded=false

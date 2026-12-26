@@ -12,7 +12,7 @@ usage.aliases = { ["Codex:git••42@blame.example"] = "Personal" }
 
 ## Other Macs
 
-Use the exact name from `rex hosts` for each trusted Mac with an open Rex session. Each refresh runs the collector there and returns masked account labels, account hashes and quota readings.
+Open the panel in a local session. Add each trusted Mac by its exact name from `rex hosts` and keep a Rex session open there. The peer only needs Rex, Python and the sources you use. Each refresh runs the collector there and returns account hashes, masked emails, display names, plans and quota readings.
 
 ```lua
 usage.device = "Laptop"
@@ -24,7 +24,7 @@ Press Tab to filter by host. **Shared** shows the newest reading for each window
 
 ## Reading quotas
 
-**Updated** shows the age of the oldest reading on a row. A dash means no current reading is available. Open details for reset times, available credits and banked resets. In All hosts, **Source** identifies the Mac that supplied each reading. Select a host to check its own reading.
+**Updated** shows the age of the oldest reading on a row. A dash means no current reading is available. Of the limits with a known reset time, the footer shows the one with the lowest percentage left. Times are local to the Mac running the panel. Open details for reset times, available credits and banked resets. The title names the source Mac when all readings come from one host. Otherwise **Source** shows it for each reading.
 
 Codex groups available resets by expiry. **Expiry unknown** means the total includes resets without details. **Next expiry** on an imported total applies to the earliest reset only.
 
@@ -54,4 +54,4 @@ usage.snapshots = { "~/quota.json" }
 
 ## Refresh
 
-R checks all configured hosts. It rereads local files and respects each source’s cooldown. The panel ignores repeat requests for ten seconds after a check. Each host reuses Codex results for five minutes and Antigravity and Go results for fifteen minutes, including failures. After switching logins, check **Updated** before relying on a reading.
+Press R in either view to check all configured hosts, even with a host filter active. The panel ignores repeat requests for ten seconds after a check. Each Mac rereads its files and reuses Codex results for five minutes and Antigravity and Go results for fifteen minutes, including failures. **Last known** means a check failed and the panel is showing saved data. After switching logins, check **Updated** before relying on a reading.

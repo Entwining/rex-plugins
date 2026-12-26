@@ -3,18 +3,40 @@ local flavor = "org.entwining.usage"
 if not rex.block_type then
   local settings = {}
   rex.plugin{ name = "usage", module = ... }
+  local function target(view, block_id)
+    for _, window in ipairs(view.windows) do
+      if not block_id and window.window_id == view.active_window_id then return window end
+      for _, layer in ipairs(window.layers) do
+        for _, block in ipairs(layer.blocks) do
+          if block.block_id == block_id then return window end
+        end
+      end
+    end
+  end
+
   rex.action{
     name = "usage", title = "Show Agent Usage",
     run = function(ctx)
-      local sessions = rex.exec({"rex","--autostart=false","ls","-q","--short=false"},
-        {timeout=3, env={PATH=rex.exec.login_path()}})
-      assert(sessions and sessions.code==0 and sessions.stdout:find(ctx.session_id,1,true),
+      assert(ctx.session_id and not ctx.server,
         "Open Usage in a local Rex session and configure peers for other Macs.")
+      local view = rex.session.view{}
+      local window = view and target(view, ctx.block_id)
+      if not window then return end
+      for _, layer in ipairs(window.layers) do
+        for _, block in ipairs(layer.blocks) do
+          if block.flavor == flavor then
+            rex.session.focus_block{ block_id = block.block_id }
+            return
+          end
+        end
+      end
       local size = ctx.block_id and rex.block.call("com.superlogical.terminal", "size", { block_id = ctx.block_id })
       local w = math.min(0.96, 88 / (size and size.columns or 120))
       local h = math.min(0.96, 21 / (size and size.rows or 32))
       assert(rex.session.new_layer{
-        session_id = ctx.session_id, window_id = ctx.window_id, focus = true,
+        window_id = window.window_id, focus = true,
+        -- Concurrent clients can see the same empty tab. Closing changes its revision.
+        idempotency_key = flavor .. window.window_id .. "/" .. view.revision,
         bounds = { (1-w)/2, (1-h)/2, w, h },
         layout = { block = { flavor = flavor, options = settings } },
       })
@@ -39,13 +61,13 @@ def stamp(value):
         return int(datetime.datetime.fromisoformat(value.replace("Z","+00:00")).timestamp())
     return int(value or 0)
 
-def account(provider, email="", scope="", plan="", label=""):
+def account(provider, email="", scope="", plan=""):
     name, _, domain = (email or "").partition("@")
     prefix = min(3, len(name)//2)
     suffix = min(2, max(0, len(name)-prefix-2))
     masked = name[:prefix] + "••" + (name[-suffix:] if suffix else "") + "@" + domain if domain else ""
-    key = hashlib.sha256(json.dumps([provider, email.lower(), scope]).encode()).hexdigest() if email and scope else ""
-    return dict(provider=provider, key=key, user=label or masked, plan=plan or "",
+    identity = hashlib.sha256(json.dumps([provider, email.lower(), scope]).encode()).hexdigest() if email else ""
+    return dict(provider=provider, key=identity if scope else "", localId=identity, user=masked, plan=plan or "",
                 meters=[], extras=[], observed=now)
 
 def add(a, group, window, left, reset, observed=None):
@@ -105,7 +127,7 @@ def codex():
             if w:
                 add(a, group, period(w.get("windowDurationMins"),slot), 100-w["usedPercent"], w.get("resetsAt"))
         individual = q.get("individualLimit")
-        if individual and individual.get("remainingPercent") is not None:
+        if individual and individual.get("limit") != "unlimited" and individual.get("remainingPercent") is not None:
             add(a, group, "Budget", individual["remainingPercent"], individual.get("resetsAt"))
     return a
 
@@ -113,17 +135,24 @@ def cli(*args):
     return json.loads(subprocess.check_output(args, timeout=6, stderr=subprocess.DEVNULL))
 
 def claude():
-    try:
-        login = cli("claude","auth","status")
-    except errors:
-        login = cli("claude","--subscription","auth","status")
-    if not login.get("loggedIn"):
-        raise ValueError()
-    a = account("Claude", login.get("email"), login.get("orgId"), login.get("planTier") or login.get("subscriptionType"))
     path = pathlib.Path(config.get("claudeFile") or home/".cache/claude-statusline/rate-limits.json").expanduser()
-    if not path.exists():
-        a["warning"] = "Connect statusline"
-        return a
+    if not path.is_file():
+        if shutil.which("claude") or config.get("claudeFile"):
+            return dict(account("Claude"), warning="Connect statusline")
+        return None
+    login = {}
+    for args in ([], ["--subscription"]):
+        try:
+            status = cli("claude", *args, "auth", "status")
+            if status.get("loggedIn"):
+                login = status
+            break
+        except subprocess.CalledProcessError:
+            continue
+        except errors:
+            break
+    a = account("Claude", login.get("email"), login.get("orgId"), login.get("planTier") or login.get("subscriptionType"))
+    modified = path.stat().st_mtime
     data = json.loads(path.read_text())
     data = data.get("rate_limits",data)
     for kind, w in data.items():
@@ -134,7 +163,8 @@ def claude():
             group = kind.split(":",1)[1] if ":" in kind else kind[10:]
             kind = "seven_day"
         window = {"five_hour":"5h","seven_day":"Week"}.get(kind,kind)
-        add(a, group, window, 100-w["used_percentage"], w.get("resets_at"), w.get("observed_at") or path.stat().st_mtime)
+        add(a, group, window, 100-w["used_percentage"], w.get("resets_at"), w.get("observed_at", modified) or 0)
+    a["observed"] = max((m["observed"] for m in a["meters"]), default=0)
     return a
 
 def agy():
@@ -188,7 +218,7 @@ def probe(name):
         return dict(account("Source"),warning="Unknown source")
     if name=="go" and not os.environ.get("OPENCODE_GO_API_KEY"):
         return dict(account("Go"),warning="Not configured")
-    if name!="go" and not shutil.which(name):
+    if name not in ("go","claude") and not shutil.which(name):
         return None
     provider, fn, ttl = providers[name]
     failed = account(provider)
@@ -214,7 +244,9 @@ def probe(name):
                 result = fn()
             except errors:
                 result = saved.get("data",failed)
-                result["warning"] = "Last known" if result["meters"] else "Unavailable"
+                result["stale"] = bool(result["meters"] or result["extras"])
+                if not result["stale"]:
+                    result["warning"] = "Unavailable"
             tmp = path.with_suffix(".tmp")
             tmp.write_text(json.dumps(dict(until=int(time.time())+ttl,data=result)))
             tmp.replace(path)
@@ -248,10 +280,15 @@ local peer = [=[
 import json, subprocess, sys
 cmd = ["rex","--autostart=false","--timeout","16s","-S",sys.argv[1]]
 sessions = json.loads(subprocess.check_output(cmd+["ls","--json"]))["sessions"]
+if not sessions:
+    print(json.dumps({"rows":[{"provider":"Host","warning":"No session"}]}))
+    sys.exit()
 result = subprocess.check_output(cmd+["do","-s",sessions[0]["session_id"],"--json","--args","-","-e",
-    'return assert(rex.exec.session({"python3","-c",rex.args.source,rex.args.config},{timeout=14})).output'],
+    'return assert(rex.exec.session({"python3","-c",rex.args.source,rex.args.config},{timeout=14}))'],
     input=json.dumps(dict(source=sys.argv[2],config=sys.argv[3])).encode())
-print(json.loads(result))
+run = json.loads(result)
+if run["ok"]:
+    print(run["output"])
 ]=]
 
 local Usage = rex.block_type{ name = flavor, title = "Usage" }
@@ -261,20 +298,32 @@ local plans = { promax = "Pro Max", pro = "Pro", plus = "Plus", max_20x = "Ultra
 
 local function read(job)
   local result = job and job:wait()
-  if not result then return end
+  if not (result and result.ok) then return end
   local ok, data = pcall(rex.json.decode, result.stdout)
   if ok and type(data) == "table" then return data end
 end
 
 local function groupName(name)
-  if name=="" then return "All" end
+  if name=="" then return "Account" end
   return (name:gsub(" [Mm]odels$",""):gsub(" and "," + "))
 end
 
+local function expired(m)
+  return m.reset>0 and m.reset<=os.time()
+end
+
+local function newer(m, old)
+  if not old then return true end
+  if expired(old)~=expired(m) then return expired(old) end
+  return m.observed>old.observed
+end
+
 local function overview(rows)
-  local lines = {}
+  local lines, models = {}, false
   for i,r in ipairs(rows) do
     if i>1 and rows[i-1].provider~=r.provider then table.insert(lines,false) end
+    r.models=#r.groups>1 or (#r.groups==1 and r.groups[1].name~="")
+    models=models or r.models
     r.start=#lines+1
     local function add(title, short, week, other)
       local oldest
@@ -284,9 +333,8 @@ local function overview(rows)
       table.insert(lines,{i=i, title=title, short=short, week=week, other=other, observed=oldest})
     end
     if #r.groups==0 then add(r.warning or "—") end
-    if #r.groups>0 and r.warning=="Connect statusline" then r.warning=nil end
     for _,g in ipairs(r.groups) do
-      local title = groupName(g.name)
+      local title = r.models and groupName(g.name) or ""
       if g.windows["5h"] then table.insert(r.meters,g.windows["5h"]) end
       if g.windows.Week then table.insert(r.meters,g.windows.Week) end
       if g.windows["5h"] or g.windows.Week then add(title,g.windows["5h"],g.windows.Week) end
@@ -295,9 +343,13 @@ local function overview(rows)
         add(title,nil,nil,g.windows[label])
       end
     end
+    for _,m in ipairs(r.meters) do
+      if m.stale then r.stale=true end
+    end
+    if r.stale then r.warning=r.warning and "Last known · "..r.warning or "Last known" end
     r.finish=#lines
   end
-  return lines
+  return lines, models
 end
 
 local function rebuild(self)
@@ -309,12 +361,18 @@ local function rebuild(self)
       if not data or not data[1] then
         data = {{ provider = "Host", warning = data and "No sources" or "Offline" }}
       end
-      for j, a in ipairs(data) do
-        local id = a.key and a.key ~= "" and a.key or i .. "/" .. a.provider .. "/" .. j
+      local seen = {}
+      for _, a in ipairs(data) do
+        local id = a.key
+        if not id or id == "" then
+          local localId = a.provider .. "/" .. (a.localId or a.user or "")
+          seen[localId] = (seen[localId] or 0) + 1
+          id = i .. "/" .. localId .. "/" .. seen[localId]
+        end
         local r = byId[id]
         if not r then
           if not order[a.provider] then order[a.provider] = #rows+1 end
-          r = { id=id, provider=a.provider, user=a.user or "", plan=plans[a.plan] or a.plan or "",
+          r = { id=id, provider=a.provider, user=a.user or "",
                 host=host.name, meters={}, groups={}, index={}, position=#rows+1 }
           r.alias = self.aliases[a.provider .. ":" .. r.user]
           r.label = r.alias or r.user:match("^[^@]+") or "—"
@@ -323,12 +381,13 @@ local function rebuild(self)
           r.host = "Shared"
         end
         if not r.observed or (a.observed or 0)>r.observed then
-          r.source, r.warning = host.name, a.warning
+          r.source, r.warning, r.stale = host.name, a.warning, a.stale
+          r.plan = plans[a.plan] or a.plan or ""
           r.extras, r.observed = a.extras or {}, a.observed or 0
         end
 
         for _, m in ipairs(a.meters or {}) do
-          m.source = host.name
+          m.source, m.stale = host.name, a.stale
           local g = r.index[m.group]
           if not g then
             g = { name=m.group, windows={}, other={} }
@@ -337,7 +396,7 @@ local function rebuild(self)
           end
           local old = g.windows[m.window]
           if not old and m.window ~= "5h" and m.window ~= "Week" then table.insert(g.other,m.window) end
-          if not old or m.observed > old.observed then g.windows[m.window] = m end
+          if newer(m,old) then g.windows[m.window] = m end
         end
       end
     end
@@ -346,7 +405,7 @@ local function rebuild(self)
     if a.provider == b.provider then return a.position < b.position end
     return order[a.provider] < order[b.provider]
   end)
-  self.lines=overview(rows)
+  self.lines,self.models=overview(rows)
   self.rows, self.selected = rows, 1
   if previous then
     for i,r in ipairs(rows) do
@@ -386,12 +445,16 @@ local function refresh(self)
     local before=self.rows[self.selected]
     rebuild(self)
     local after=self.rows[self.selected]
-    if before and after and before.id==after.id and #after.meters>0 then
-      self.notice="No newer quota data"
+    if before and after and before.id==after.id and #after.meters>0 and
+        #before.meters==#after.meters and after.observed<=before.observed then
+      self.notice="No newer reading for this account"
       for _,m in ipairs(after.meters) do
         local group=before.index[m.group]
         local old=group and group.windows[m.window]
-        if not old or m.observed>old.observed then self.notice=nil break end
+        if not old or m.observed~=old.observed or m.left~=old.left or m.reset~=old.reset or m.source~=old.source then
+          self.notice=nil
+          break
+        end
       end
     end
     self.loading, self.nextRead = false, os.time()+10
@@ -441,6 +504,10 @@ function Usage.keys:q() self:close() end
 function Usage.keys:escape()
   if self.detail then self.detail=false else self:close() end
 end
+Usage.keys.right = Usage.keys.enter
+function Usage.keys:left()
+  self.detail=false
+end
 Usage.keys.r = refresh
 
 function Usage.on:mouse(e)
@@ -454,7 +521,7 @@ function Usage.on:mouse(e)
 end
 
 local function date(t)
-  return t and t>0 and os.date("%b %d %H:%M",t) or "—"
+  return t and t>0 and os.date("%m-%d %H:%M",t) or "—"
 end
 
 local function interval(s)
@@ -472,16 +539,6 @@ local function age(t)
   return math.floor(s/86400).."d ago"
 end
 
-local function expired(m)
-  return m.reset>0 and m.reset<=os.time()
-end
-
-local function percent(m)
-  if not m or expired(m) then return "—" end
-  if m.left>0 and m.left<1 then return "<1%" end
-  return math.floor(m.left).."%"
-end
-
 local width, clip = rex.text.width, rex.text.truncate
 local low = rex.tui.style{fg=3,bold=true}
 local empty = rex.tui.style{fg=1,bold=true}
@@ -489,7 +546,7 @@ local empty = rex.tui.style{fg=1,bold=true}
 local shade = "#394153"
 local selected = rex.tui.style{bg=shade}
 local highlight = {
-  [dim]=rex.tui.style{bg=shade,dim=true},
+  [dim]=rex.tui.style{bg=shade,fg="#b8becb"},
   [low]=rex.tui.style{bg=shade,fg=3,bold=true},
   [empty]=rex.tui.style{bg=shade,fg=1,bold=true},
 }
@@ -497,6 +554,8 @@ local highlight = {
 function Usage:draw(s)
   self.hits={}
   local w,h = math.min(s.width-4,82),math.min(s.height,19)
+  local narrow=w<79
+  if not self.models then w=math.min(w,74) end
   local left,top = math.floor((s.width-w)/2)+1,math.floor((s.height-h)/2)
   if w<53 or h<12 then s:print(1,1,"Enlarge pane · Q Close") return end
   local shaded
@@ -512,63 +571,78 @@ function Usage:draw(s)
     table.insert(self.hits,{x=x+left,y=y+top,stop=x+left+len,run=fn,arg=arg})
   end
   local function meter(x,y,m)
-    local label=percent(m)
-    local style=label=="—" and dim or m.left<=5 and empty or m.left<=20 and low or nil
-    right(x,y,label,style)
+    if not m or expired(m) then return right(x,y,"—",dim) end
+    local left=math.floor(m.left)
+    local label=left==0 and m.left>0 and "<1%" or left.."%"
+    right(x,y,label,left<=5 and empty or left<=20 and low or nil)
   end
   local row=self.rows[self.selected]
-  local divider=string.rep("─",w-2)
-  put(1,5,divider,dim)
+  local divider=string.rep("─",w)
+  put(0,5,divider,dim)
   local space=h-10
-  local narrow=w<79
   local last=h-1
   if self.detail and row then
-    put(1,2,row.provider,bold)
-    put(3+width(row.provider),2,row.plan,dim)
-    local identity=row.alias and row.user~="" and row.alias.."  ·  "..row.user or row.alias or row.user
-    right(w-1,2,clip(identity,math.max(0,w-6-width(row.provider..row.plan))))
     local lines={}
-    for _,m in ipairs(row.meters) do table.insert(lines,m) end
+    local origin, mixed
+    local function add(item,host)
+      origin=origin or host
+      if origin~=host then mixed=true end
+      table.insert(lines,item)
+    end
+    for _,m in ipairs(row.meters) do add(m,m.source) end
     for _,e in ipairs(row.extras) do
       if tonumber(e.value)~=0 and (e.expires==0 or e.expires>os.time()) then
         if #lines==#row.meters and #lines>0 then table.insert(lines,false) end
-        table.insert(lines,e)
+        add(e,row.source)
       end
     end
+    put(1,2,row.provider,bold)
+    local plan=row.plan
+    if origin and not mixed then plan=plan=="" and origin or plan.." · "..origin end
+    plan=clip(plan,math.max(0,w-width(row.provider)-24))
+    put(3+width(row.provider),2,plan,dim)
+    local identity=row.alias and row.user~="" and row.alias.."  ·  "..row.user or row.alias or row.user
+    right(w-1,2,clip(identity,math.max(0,w-6-width(row.provider..plan))))
     self.maxOffset=math.max(0,#lines-space)
     self.offset=math.min(self.offset,self.maxOffset)
     local compact=w<72
-    local scope=1
-    local col=math.max(28,compact and w-29 or w-48)
-    local amount=compact and w-15 or w-34
-    put(scope,4,"Quota",dim)
-    put(col-12,4,"Source",dim)
+    local models=row.models
+    local amount=compact and w-15 or math.max(40,w-36)
+    local source=models and math.min(17,amount-23) or 1
+    local col=mixed and math.min(source+14,amount-12) or models and 19 or 1
+    if not mixed and not models then amount=math.floor((w-13)/2) end
+    local resets=math.floor((amount+w-24)/2)
+    if models then put(1,4,"Model",dim) end
+    if mixed then put(source,4,"Source",dim) end
     put(col,4,"Window",dim)
     right(amount,4,"Left",dim)
-    if not compact then put(w-30,4,"Resets",dim) end
+    if not compact then put(resets,4,"Resets",dim) end
     put(w-13,4,"Updated",dim)
-    if #lines==0 then put(scope,6,row.warning or "No readings",dim) end
+    if #lines==0 then put(1,6,row.warning or "No readings",dim) end
     local lastLine=math.min(#lines,self.offset+space)
     for i=self.offset+1,lastLine do
       local item=lines[i]
       local y=5+i-self.offset
       if not item then
-        if i>self.offset+1 then put(1,y,divider,dim) end
+        if i>self.offset+1 then put(0,y,divider,dim) end
       elseif item.window then
-        put(scope,y,clip(groupName(item.group),col-scope-13))
-        put(col-12,y,clip(item.source,11),dim)
+        if models and (i==self.offset+1 or lines[i-1].group~=item.group) then
+          put(1,y,clip(groupName(item.group),(mixed and source or col)-2))
+        end
+        if mixed then put(source,y,clip(item.source,col-source-1),dim) end
         put(col,y,clip(item.window,amount-col-5),dim)
         meter(amount,y,item)
-        if not compact then put(w-30,y,expired(item) and "Ended" or date(item.reset),dim) end
+        if not compact then put(resets,y,expired(item) and "Ended" or date(item.reset),dim) end
         put(w-13,y,date(item.observed),dim)
       else
-        put(scope,y,item.label)
-        right(amount,y,clip(item.value,12))
+        put(models and 1 or col,y,item.label,dim)
+        local available = models and (mixed and amount-col or amount-15) or amount-col-width(item.label)-1
+        right(amount,y,width(item.value)>available and "…" or item.value)
         local expiry
         if item.expires>0 then
           expiry=(item.summary and "Next expiry " or "Expires ")..date(item.expires)
         elseif item.partial or item.summary then expiry="Expiry unknown" end
-        put(col-12,y,clip(row.source,11),dim)
+        if mixed then put(source,y,clip(row.source,col-source-1),dim) end
         if expiry then right(w-1,y,compact and (item.expires>0 and date(item.expires) or "Unknown") or expiry,dim) end
       end
     end
@@ -599,18 +673,20 @@ function Usage:draw(s)
         if x+width(label)>endX-2 then tab(i,"›") break end
         tab(i,label)
       end
-    else put(1,2,self.hosts[1].name,bold) end
+    else put(1,2,clip(self.hosts[1].name,w-15),bold) end
     if self.loading then right(w-1,2,"Refreshing…",dim) end
     local lines=self.lines
     local edge=narrow and w-1 or w-11
-    local hostX=narrow and 18 or 27
-    local quotaX=hostX+10
     local accountX=9
+    local planX=self.models and 18 or 20
+    local hostX=narrow and 18 or planX+10
+    local hideHost=self.models and w<64
+    local quotaX=hideHost and hostX or hostX+10
     put(1,4,"Agent",dim)
     put(accountX,4,"Account",dim)
-    if not narrow then put(18,4,"Plan",dim) end
-    put(hostX,4,"Host",dim)
-    put(quotaX,4,"Quota",dim)
+    if not narrow then put(planX,4,"Plan",dim) end
+    if not hideHost then put(hostX,4,"Host",dim) end
+    if self.models then put(quotaX,4,"Model",dim) end
     right(edge-11,4,"5h left",dim)
     right(edge,4,"Week left",dim)
     if not narrow then right(w-1,4,"Updated",dim) end
@@ -626,11 +702,11 @@ function Usage:draw(s)
         if shaded then put(0,y,string.rep(" ",w)) end
         if j==r.start or j==first then
           put(1,y,clip(r.provider,7))
-          put(accountX,y,clip(r.label,8))
-          if not narrow then put(18,y,clip(r.plan,8),dim) end
-          put(hostX,y,clip(r.host,9),dim)
+          put(accountX,y,clip(r.label,(narrow and hostX or planX)-accountX-1))
+          if not narrow then put(planX,y,clip(r.plan,8),dim) end
+          if not hideHost then put(hostX,y,clip(r.host,9),dim) end
         end
-        put(quotaX,y,clip(l.title,edge-quotaX-19))
+        if l.title~="" then put(quotaX,y,clip(l.title,edge-quotaX-19)) end
         if l.other then
           right(edge-7,y,clip(l.other.window,10),dim)
           meter(edge,y,l.other)
@@ -642,7 +718,7 @@ function Usage:draw(s)
         shaded=false
         hit(0,y,w,inspect,l.i)
       elseif j>first then
-        put(1,y,divider,dim)
+        put(0,y,divider,dim)
       end
     end
     if not row then put(1,6,"Reading quotas…",dim) end
@@ -656,7 +732,13 @@ function Usage:draw(s)
       elseif nextLimit then
         local group=nextLimit.group=="" and "" or groupName(nextLimit.group).." · "
         local label=nextLimit.window=="Week" and "Weekly" or nextLimit.window
-        right(w-1,h-3,clip(group..label.." reset in "..interval(nextLimit.reset-os.time()),w-2),dim)
+        local when=date(nextLimit.reset)
+        local prefix=clip(group..label.." resets",w-width(when)-3)
+        put(1,h-3,prefix,dim)
+        put(width(prefix)+2,h-3,when,dim)
+        local suffix=" · "..interval(nextLimit.reset-os.time())
+        local x=width(prefix)+width(when)+2
+        if x+width(suffix)<w then put(x,h-3,suffix,dim) end
       end
     end
     if #lines>space then right(w-1,last,self.selected.."/"..#self.rows,dim) end
@@ -669,14 +751,13 @@ function Usage:draw(s)
     x=x+width(key..label)+(narrow and 3 or 5)
   end
   if self.detail then
-    hint("Esc","Back",Usage.keys.escape)
+    hint("←","Back",Usage.keys.left)
     if self.maxOffset>0 and not narrow then hint("↑↓","Scroll") end
   else
     if not narrow then hint("↑↓","Select") end
     if #self.hosts>1 then hint("Tab","Host",Usage.keys.tab) end
-    hint("Enter","Details",Usage.keys.enter)
+    hint("→","Details",Usage.keys.right)
   end
   hint("R",self.loading and "Reading" or self.waiting and self.waiting.."s" or "Refresh",refresh)
-  if self.detail then hint("Q","Close",Usage.keys.q)
-  else hint("Esc","Close",Usage.keys.escape) end
+  hint("Q","Close",Usage.keys.q)
 end

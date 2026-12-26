@@ -60,6 +60,6 @@ local usage = require("rex-plugins.usage")
 rex.bind("ctrl+cmd+u", "usage")
 ```
 
-Press Enter for details, Esc to go back and Esc again to close. Q closes either view.
+Press → or Enter for details and ← or Esc to go back. Esc closes the list. Q closes either view.
 
-Requires [Rex Server 1.1.0-preview.2](https://www.superlogical.com/rex/changelog) or later and Python 3.9+ on each host.
+Requires [Rex Server 1.1.0-preview.2](https://www.superlogical.com/rex/changelog) or later on the Mac running the panel, Rex Server 1.0.2-preview.1 or later on peers and Python 3.9+ on each Mac.

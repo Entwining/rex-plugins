@@ -68,11 +68,27 @@ if not rex.block_type then
     end
   end
 
+  local function open_remote(ctx)
+    -- Let the session host use its own settings. An unrelated action can also be named "usage".
+    local catalog = assert(rex.call("block_creator.list"))
+    for _, creator in ipairs(catalog.creators) do
+      for _, entry in ipairs(creator.flavors) do
+        if entry.flavor == flavor then
+          assert(rex.call("client.action", {
+            action = "usage", session_id = ctx.session_id, block_id = ctx.block_id,
+          }))
+          return
+        end
+      end
+    end
+    error("Install Usage on the Mac hosting this session or open it in a local tab.", 0)
+  end
+
   rex.action{
     name = "usage", title = "Show Agent Usage",
     run = function(ctx)
-      assert(ctx.session_id and not ctx.server,
-        "Open Usage in a local Rex session and configure peers for other Macs.")
+      assert(ctx.session_id, "Open a Rex session to show Usage.")
+      if ctx.server then return open_remote(ctx) end
       local view = rex.session.view{}
       local window = view and target(view, ctx.block_id)
       if not window then return end

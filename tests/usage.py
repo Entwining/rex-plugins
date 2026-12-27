@@ -877,6 +877,33 @@ class Usage(unittest.TestCase):
         return result
 
     @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex config checks run separately")
+    def test_remote_session(self):
+        shutil.copyfile(ROOT/"usage.lua",self.home/"usage.lua")
+        self.check_config(self.home,'''
+local run,request
+rex.action=function(action) run=action.run end
+local usage=require("usage")
+usage.snapshots={"~/local.json"}
+usage.peers={"Studio"}
+local ctx={server="Studio",session_id="session:remote",block_id="block:target"}
+local entry={flavor="other.usage"}
+rex.call=function(method,args)
+  if method=="block_creator.list" then return {creators={{flavors={entry}}}} end
+  assert(method=="client.action")
+  request=args
+  return {}
+end
+local ok,err=pcall(run,ctx)
+assert(not ok and err:find("Install Usage") and not request)
+entry.flavor="org.entwining.usage"
+run(ctx)
+assert(request.action=="usage" and request.session_id==ctx.session_id and request.block_id==ctx.block_id)
+for key in pairs(request) do
+  assert(key=="action" or key=="session_id" or key=="block_id")
+end
+''')
+
+    @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex config checks run separately")
     def test_host_settings(self):
         for module in ("usage.lua","panel.lua"):
             shutil.copyfile(ROOT/"usage.lua",self.home/module)

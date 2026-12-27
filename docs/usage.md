@@ -1,6 +1,8 @@
 # Usage
 
-After [loading the plugin](../README.md#usage), press ⇧⌘P in a local session and choose **Show Agent Usage**. Start with your existing CLI logins. Opening the panel can contact those providers.
+After [loading the plugin](../README.md#usage), press ⇧⌘P in a Rex tab and choose **Show Agent Usage**. Start with your existing CLI logins. Opening the panel can contact those providers.
+
+The panel runs on the Mac hosting the session. For example, if you use Rex on a laptop and open Usage in a Mac Mini session, load the plugin on both Macs. The panel uses the Mini’s logins, settings and peer list. To see the laptop’s accounts too, add it to the [Mini’s peers](#other-macs-and-account-names).
 
 ## Read a quota
 
@@ -42,7 +44,7 @@ Set `usage.peers` to the other Macs you trust, using their exact names from `rex
 usage.peers = { "Mac Mini", "Studio" }
 ```
 
-Keep a Rex session open on each peer. Only the Mac showing the panel needs the plugin. It sends the collector to each peer, which runs it with Python and returns masked accounts, comparison hashes, plans and readings. A name alone uses automatic discovery on that Mac. Local API choices, exclusions and file paths stay local.
+Keep a Rex session open on each peer. A Mac that only supplies readings needs no plugin. The panel sends the collector to each peer, which runs it with Python and returns masked accounts, comparison hashes, plans and readings. A name alone uses automatic discovery on that Mac. Local API choices, exclusions and file paths stay local.
 
 Use **All hosts** to compare accounts and Tab to see what each Mac reported. Two Macs signed into different Codex accounts get separate rows. Two Macs reporting the same Claude login and organization share one row marked **Shared**. Its newest active weekly reading can come from one Mac and its Fable reading from another. Details identify the source of each reading.
 

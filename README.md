@@ -4,7 +4,7 @@ Each plugin adds actions to the [Rex](https://www.superlogical.com/rex) Command 
 
 ## Install
 
-Install on the Mac where you use Rex, even for remote panes. Clone the repository beside your Rex `init.lua` (usually in `~/.config/rex`).
+On the Mac where you use Rex, clone the repository beside your Rex `init.lua` (usually in `~/.config/rex`).
 
 ```sh
 git clone https://github.com/Entwining/rex-plugins.git ~/.config/rex/rex-plugins
@@ -53,7 +53,7 @@ Requires Rex 1.0.1-preview.1 or later and Rex Server 1.0.2-preview.1 or later on
 
 ### `usage`
 
-In a local Rex session, choose **Show Agent Usage** to see how much quota you have left and when it resets. Usage checks [supported clients](docs/usage.md#automatic-discovery) such as Codex, Claude Code, Antigravity and GitHub Copilot with your existing logins.
+Choose **Show Agent Usage** to see how much quota you have left and when it resets. Usage checks [supported clients](docs/usage.md#automatic-discovery) such as Codex, Claude Code, Antigravity and GitHub Copilot with your existing logins.
 
 ```lua
 local usage = require("rex-plugins.usage")
@@ -61,6 +61,8 @@ local usage = require("rex-plugins.usage")
 ```
 
 Press → or Enter for details, ← or Esc to go back, R to refresh all accounts and Q to close. Running the action again returns to the same panel in that tab.
+
+To open the panel in a remote session, load Usage on the Mac hosting that session too. The panel uses that Mac’s settings.
 
 To [compare accounts across Macs](docs/usage.md#other-macs-and-account-names), set `usage.peers = { "Mac Mini", "Studio" }` using names from `rex hosts`. Each Mac can also [query providers directly](docs/usage.md#direct-apis) or [read saved quotas](docs/usage.md#saved-readings).
 

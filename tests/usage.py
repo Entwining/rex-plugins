@@ -1100,12 +1100,17 @@ position("Sonnet",13)
     @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex config checks run separately")
     def test_panel_arrivals(self):
         for name in ("codex","claude","agy"):
-            self.install(name,fixture(name))
+            client=fixture(name)
+            if name=="agy":
+                groups=client["usage"]["command"]["data"]["groups"]
+                for label in ("Premium","Flash"):
+                    groups.append(dict(name=label,buckets=groups[0]["buckets"]))
+            self.install(name,client)
         codex,claude,agy = self.collect()
         self.install("codex",fixture("codex",OTHER,used=60))
         self.install("claude",fixture("claude",OTHER))
         other,work,_ = self.collect()
-        replies = {"Local":[codex], "Mini":[claude,agy], "Studio":[other,work], "Air":[]}
+        replies = {"Local":[codex], "Mini":[claude], "Studio":[other,work], "Air":[agy]}
         shutil.copyfile(ROOT/"usage.lua",self.home/"usage.lua")
         self.check_config(self.home,"local rows=rex.json.decode([==["+json.dumps(replies)+"]==])\n"+'''
 local panel={on={},options={settings={peers={"Mini","Studio","Air"}}},every=function() end}
@@ -1133,15 +1138,34 @@ local function checkFrame(width,height)
   end}
   assert(agent==4 and quit==height-1)
   if frame>=ready.Studio then
-    assert(quota==(frame>=ready.Local and 7 or 6) and selected==quota,"Studio Codex lost its place at frame "..frame)
+    assert(quota==(frame>=ready.Local and 7 or 6),"Studio Codex moved at frame "..frame)
+    assert(selected==quota,"Start at the top, then follow the inspected account")
   end
 end
 function panel:redraw()
   for _,size in ipairs({{84,19},{64,14},{38,12}}) do checkFrame(size[1],size[2]) end
+  if frame==ready.Studio then
+    panel:key{key="right"}
+    panel:key{key="left"}
+  end
   frame=frame+1
 end
 panel:create()
 assert(frame>ready.Local)
+function panel:redraw() end
+local function bottom()
+  local flash
+  panel:draw{width=84,height=12,print=function(_,x,y,text)
+    if text=="Flash" then flash=y end
+  end}
+  assert(flash==7,"Lost the last model after scrolling")
+end
+panel:key{key="up"}
+panel:key{key="up"}
+bottom()
+panel.nextRead=0
+panel:key{key="r"}
+bottom()
 ''')
 
     @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex layout checks run separately")

@@ -1300,11 +1300,7 @@ end
 local providerOrder = { Codex=1, Claude=2, agy=3, Host=5 }
 
 local function rebuild(self)
-  local previous = self.rows[self.selected]
-  -- Do not scroll past the first accounts to follow an early host error.
-  if self.loading and not self.detail and self.selected==1 and previous and previous.provider=="Host" then
-    previous=nil
-  end
+  local previous = self.followSelection and self.rows[self.selected]
   local byId, rows = {}, {}
   for i, host in ipairs(self.hosts) do
     if host.rows and (self.filter == 0 or self.filter == i) then
@@ -1368,14 +1364,21 @@ local function rebuild(self)
     end
   end
   self.lines,self.models,self.otherWindows=overview(rows)
-  self.reveal=true
   self.rows, self.selected = rows, 1
   if previous then
     for i,r in ipairs(rows) do
-      if r.id == previous.id then self.selected=i return end
+      if r.id == previous.id then
+        self.selected=i
+        if self.first>previous.start then
+          self.first=math.min(r.finish,r.start+self.first-previous.start)
+        elseif r.start~=previous.start or r.finish~=previous.finish then
+          self.reveal=true
+        end
+        return
+      end
     end
-    self.detail, self.first = false, 1
   end
+  self.detail, self.first, self.followSelection = false, 1, false
 end
 
 local recent = {}
@@ -1439,10 +1442,10 @@ local function refresh(self,manual)
   end
   if not next(pending) then return end
   self.notice=nil
+  self.followSelection=manual
   self.loading = {started=os.clock(), dots=0}
   local function fetch()
     if not self.loading then return end
-    local deadline=self.loading.started+beat
     local opts = { timeout=18, stderr=false, env={ PATH=rex.exec.login_path() } }
     for i,host in pairs(pending) do
       if not self.loading then return end
@@ -1452,12 +1455,11 @@ local function refresh(self,manual)
     end
     local before=self.rows[self.selected]
     while true do
-      local changed=receive(self,pending,deadline)
+      local changed=receive(self,pending,os.clock()+beat)
       if not self.loading then return end
       if changed then rebuild(self) end
       if not next(pending) then break end
       self:redraw()
-      deadline=deadline+beat
     end
     local after=self.rows[self.selected]
     if manual and before and after and before.id==after.id and #after.meters>0 and
@@ -1506,12 +1508,16 @@ end
 local function choose(self,i)
   if self.detail or self.filter==i then return end
   self.filter, self.first, self.notice = i,1,nil
+  self.followSelection,self.reveal=true,true
   rebuild(self)
 end
 
 local function inspect(self,i)
   self.notice=nil
-  if self.rows[i] then self.selected,self.detail,self.offset=i,true,0 end
+  if self.rows[i] then
+    self.followSelection=true
+    self.selected,self.detail,self.offset=i,true,0
+  end
 end
 
 local function move(self,step,scroll)
@@ -1521,6 +1527,7 @@ local function move(self,step,scroll)
   end
   local row=self.rows[self.selected]
   if not row or not self.space then return end
+  self.followSelection=true
   self.notice=nil
   local first,space=self.first,self.space
   if scroll or step<0 and row.start<first or step>0 and row.finish>=first+space then
@@ -1793,7 +1800,7 @@ function Usage:draw(s)
       right(edge,4,small and "Week" or "Week left",dim)
     end
     if not narrow then right(w-1,4,"Updated",dim) end
-    local first=math.min(self.first or 1,math.max(1,#lines-space+1))
+    local first=math.min(self.first,math.max(1,#lines-space+1))
     if row and (self.reveal or self.space~=space or row.start>=first+space) then
       first=showAccount(row,first,space)
     end

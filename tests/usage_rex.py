@@ -25,11 +25,20 @@ class RexUsage(unittest.TestCase):
         endpoint = f"unix://{home}/s"
         env = dict(HOME=str(home),TMPDIR=str(home),PATH=os.defpath,SHELL="/bin/sh")
         binary = shutil.which("rex")
+        self.assertIsNotNone(binary,"Install the Rex CLI to run this test")
         server = subprocess.Popen([binary,"server","run","--log-level","warn","--listen",endpoint,"--restore=false",
                                    "--config",str(config),"--state-dir",str(home/"state")],
                                   cwd=home,env=env,stdout=subprocess.DEVNULL)
-        self.addCleanup(server.wait,timeout=10)
-        self.addCleanup(server.terminate)
+
+        def stop():
+            server.terminate()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+
+        self.addCleanup(stop)
 
         def rex(*args):
             return subprocess.check_output([binary,"--autostart=false","-S",endpoint,*args],
@@ -65,9 +74,13 @@ class RexUsage(unittest.TestCase):
         def screen():
             return rex("capture","-s",session,"-b",panel,"--trim")
 
+        def reading(value):
+            text = wait_for(screen,lambda text: "─"*80 in text and value in text)
+            return next(line for line in text.splitlines() if value in line)
+
         panel = show()
-        overview = wait_for(screen,lambda text: "74%" in text)
-        self.assertRegex(overview, r"(?m)^ +Claude +de•• +Local +— +74%")
+        overview = reading("74%")
+        self.assertRegex(overview, r"^ +Claude +de•• +Local +— +74%")
         key("right")
         detail = wait_for(screen,lambda text: "Back" in text)
         self.assertRegex(detail, r"(?m)^ +Claude +Local · Magpie")
@@ -78,10 +91,9 @@ class RexUsage(unittest.TestCase):
         sample["windows"][0]["remaining"] = 29
         data.write_text(json.dumps(sample))
         panel = show()
-        wait_for(screen,lambda text: "74%" in text)
+        self.assertEqual(reading("74%"),overview)
         key("r")
-        refreshed = wait_for(screen,lambda text: "29%" in text)
-        self.assertEqual(refreshed.splitlines()[5].index("29%"),overview.splitlines()[5].index("74%"))
+        self.assertEqual(reading("29%"),overview.replace("74%","29%"))
         key("esc")
         wait_for(panels,lambda ids: not ids)
 

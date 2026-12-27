@@ -49,10 +49,10 @@ Usage looks for installed commands and checks supported app bundles. **Desktop �
 - Codex reports its account and rate limits through `codex app-server`. After switching workspaces with the same email, check **Updated**. Codex may report the same user and workspace name until the next rate limit check.
 - Claude Code 2.1.328 and later in the 2.1 series can supply a [structured report for the built-in `/usage` command](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusagereport). Usage checks the CLI version and subscription login first. A status line is optional.
 - Antigravity reports its login through `agy login --status` and [model quotas through `agy usage --json`](https://antigravity.google/docs/cli/commands/usage/). The plan stays blank if the CLI omits it.
-- GitHub Copilot uses the installed `copilot` CLI’s account and quota methods. The short GH label distinguishes logins without showing the full username.
-- Grok and compatible Grok Build aliases use the CLI’s plan report with an existing agent service. Older Grok builds can report billing over ACP. Session token counts do not measure the remaining subscription.
+- GitHub Copilot needs a `copilot` CLI that reports the active account and quota meters. The short GH label distinguishes logins without showing the full username.
+- Grok and Grok Build need a running agent service and a plan report from `grok usage --json`. If the command only reports session tokens, the panel shows **Unsupported CLI**.
 - Muse Code reports allowances through `muse usage --json`. MiniMax reports plan windows through `mmx quota show --output json`. A cash balance alone does not tell you how much of a MiniMax plan remains.
-- Legacy Cursor and Devin CLIs can report a login without a quota. For those accounts, [choose a direct API](#direct-apis) or use a saved reading.
+- `cursor-agent` and Devin can report a login without a quota. To see the quota, [choose a direct API](#direct-apis) or use a saved reading.
 
 ## Compare hosts
 
@@ -62,6 +62,8 @@ Choose which hosts to read quotas from. Press **Space** or click a row to toggle
 
 New hosts start unchecked. Usage verifies newly selected hosts before saving. If one is offline, uncheck it or try again later. Two names for one server count once. Renaming an entry keeps the selection if the Rex entry ID stays the same.
 
+The session host saves selected Rex entry IDs and server IDs under `~/Library/Application Support/rex/` on macOS or `$XDG_STATE_HOME/rex/` on Linux (default `~/.local/state/rex/`).
+
 Each selected host [chooses its own sources](#choose-sources) and returns masked accounts, comparison hashes, plans and readings. It never forwards the request to other hosts. Set `usage.share = false` on a host to withhold its readings.
 
 Use **All hosts** to compare accounts and Tab to see what each host reported. Two Macs signed into different Codex accounts get separate rows. Two Macs reporting the same Claude login and organization share one row marked **Shared**. Its newest active weekly reading can come from one Mac and its Fable reading from another. Details identify the source of each reading.
@@ -70,7 +72,7 @@ Usage combines readings only when the provider, email and account or organizatio
 
 ### If a host is missing
 
-The picker uses the default Rex server’s [own host list](https://www.superlogical.com/rex/docs/reference/api#hostslist). It skips `pair://` routes and entries without a stable ID. If **D** is missing, check that the default server hosts the session and that [`usage.peers`](#upgrade-from-usagelua) is unset.
+**D** appears when the session runs on the default Rex server and its [host list](https://www.superlogical.com/rex/docs/reference/api#hostslist) has another host you can select. The picker skips `pair://` routes and entries without a stable ID.
 
 | Message | What to do |
 | --- | --- |
@@ -78,15 +80,7 @@ The picker uses the default Rex server’s [own host list](https://www.superlogi
 | **Devices changed** or **Not saved** | Press Esc, then D to see the latest selection before editing again. |
 | **Check device identity** | Verify the destination in Rex. If the change was intentional, uncheck the host, check it again and press Enter. |
 | **Identity changed** | The server differs from the one Rex expects. Check the host entry in Rex before retrying. |
-| **Load Usage on this host** | Load a compatible version of the plugin on the destination. |
-
-## Upgrade from `usage.lua`
-
-Both filenames contain the same plugin. Clones can keep `require("rex-plugins.usage")`. Single-file installs can keep downloading `usage.lua` and calling `require("usage")`. Existing shortcuts still call `usage`.
-
-An explicit `usage.peers` list replaces the device picker. Rex resolves those names just as it does for `rex -S`. To switch to the picker, remove that setting, run `rex config reload` and reopen the panel.
-
-Usage saves the selected entry and server IDs on the session host under `~/Library/Application Support/rex/` on macOS or `$XDG_STATE_HOME/rex/` on Linux (default `~/.local/state/rex/`).
+| **Load Agent Usage on this host** | Load `agent_usage.lua` on the selected host and run `rex config reload` there. |
 
 ## Optional settings
 
@@ -128,7 +122,7 @@ Direct API queries require curl 8.3 or later. Enable a source only if the Rex se
 | `kimi` | Kimi Code on api.kimi.com | `KIMI_CODE_API_KEY` |
 | `minimax` or `minimax-cn` | MiniMax plan on api.minimax.io or api.minimax.cn | `MINIMAX_API_KEY` or `MINIMAX_CN_API_KEY` respectively |
 | `mistral` | Mistral Vibe monthly budget | `MISTRAL_API_KEY` |
-| `ollama` | Ollama Cloud included and purchased credits or legacy limits | `OLLAMA_API_KEY` |
+| `ollama` | Ollama Cloud included and purchased credits | `OLLAMA_API_KEY` |
 | `cursor-api` | Cursor individual plan on api2.cursor.sh | `CURSOR_ACCESS_TOKEN` |
 | `devin-api` | Devin daily and weekly quotas on app.devin.ai | `DEVIN_BEARER_TOKEN` and `DEVIN_ORGANIZATION` (an `org_` ID) |
 

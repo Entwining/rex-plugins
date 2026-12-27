@@ -51,21 +51,17 @@ Fullscreen Pi also needs [`quote-selection.ts` from Pi Extensions](https://githu
 
 Requires Rex 1.0.1-preview.1 or later and Rex Server 1.0.2-preview.1 or later on remote hosts.
 
-<a id="usage"></a>
-
 ### `agent_usage`
 
 Choose **Show Agent Usage** to see how much quota you have left and when it resets. Usage checks [supported clients](docs/usage.md#automatic-discovery) such as Codex, Claude Code, Antigravity and GitHub Copilot with your existing logins. You can also [query providers directly](docs/usage.md#direct-apis) or [read saved quotas](docs/usage.md#saved-readings).
 
 ```lua
 require("rex-plugins.agent_usage")
--- rex.bind("ctrl+cmd+u", "usage")
+-- rex.bind("ctrl+cmd+u", "agent_usage")
 ```
 
 Press → or Enter for details, ← or Esc to go back, R to refresh all accounts and Q to close. Running the action again returns to the same panel in that tab.
 
 To [compare accounts across Rex hosts](docs/usage.md#compare-hosts), load the plugin on each host. Press **D** in the account list to choose which hosts to include. Each uses its own logins, even with no tabs open.
-
-When [upgrading from `usage.lua`](docs/usage.md#upgrade-from-usagelua), keep your existing import, download URL and shortcuts.
 
 Requires [Rex Server 1.1.0-preview.2](https://www.superlogical.com/rex/changelog) or later and Python 3.9+ on each host.

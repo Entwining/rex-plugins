@@ -70,10 +70,10 @@ class RexUsage(unittest.TestCase):
 
     def panels(self):
         blocks = json.loads(self.rex("block","ls","-s",self.session,"--json"))["blocks"]
-        return [b["block_id"] for b in blocks if b["flavor"]=="org.entwining.usage"]
+        return [b["block_id"] for b in blocks if b["flavor"]=="org.entwining.agent_usage"]
 
     def show(self):
-        self.rex("do","-s",self.session,"--origin","palette","usage")
+        self.rex("do","-s",self.session,"--origin","palette","agent_usage")
         self.panel, = self.wait_for(self.panels)
         self.resize(84,19)
 

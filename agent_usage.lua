@@ -1,4 +1,4 @@
-local flavor = "org.entwining.usage"
+local flavor = "org.entwining.agent_usage"
 
 local function query(settings, refresh)
   return rex.json.encode{
@@ -30,22 +30,9 @@ end
 
 local function register(module, collect)
   local settings = {}
-  if module=="rex-plugins.usage" or module=="rex-plugins.agent_usage" then
-    package.loaded["rex-plugins.usage"] = settings
-    package.loaded["rex-plugins.agent_usage"] = settings
-  end
-  rex.plugin{ name = "usage", module = module }
+  rex.plugin{ name = "agent_usage", module = module }
 
   -- Check the original Lua keys before JSON can drop or stringify them.
-  local function list(values, path)
-    assert(type(values)=="table", path.." must be a table")
-    local count = 0
-    for _ in pairs(values) do
-      count = count+1
-      assert(values[count]~=nil, path.." must be a list without gaps or named fields")
-    end
-  end
-
   local function validate()
     for key, value in pairs(settings) do
       if key=="sources" or key=="aliases" then
@@ -56,24 +43,16 @@ local function register(module, collect)
             "usage."..key.." must map names to "..kind.." values")
         end
       elseif key=="snapshots" then
-        list(value, "usage.snapshots")
-        for _, entry in ipairs(value) do
-          assert(type(entry)=="string", "usage.snapshots must list strings")
+        assert(type(value)=="table", "usage.snapshots must be a table")
+        local count = 0
+        for _ in pairs(value) do
+          count = count+1
+          assert(type(value[count])=="string", "usage.snapshots must be a list of paths without gaps")
         end
       elseif key=="agy" or key=="claudeFile" or key=="device" then
         assert(type(value)=="string", "usage."..key.." must be a string")
       elseif key=="share" then
         assert(type(value)=="boolean", "usage.share must be a boolean")
-      elseif key=="peers" then
-        list(value, "usage.peers")
-        local seen = {}
-        for i, name in ipairs(value) do
-          local path = "usage.peers["..i.."]"
-          assert(type(name)=="string" and name:find("%S") and not name:find("[%c:/]"),
-            path.." needs a host label from rex hosts")
-          assert(not seen[name], path.." repeats a host")
-          seen[name] = true
-        end
       else
         error("usage has an unknown setting")
       end
@@ -92,23 +71,23 @@ local function register(module, collect)
   end
 
   local function open_remote(ctx)
-    -- Let the session host use its own settings. An unrelated action can also be named "usage".
+    -- Check the panel type before calling a potentially unrelated action by name.
     local catalog = rex.call("block_creator.list")
     for _, creator in ipairs(catalog and catalog.creators or {}) do
       for _, entry in ipairs(creator.flavors or {}) do
         if entry.flavor == flavor then
           assert(rex.call("client.action", {
-            action = "usage", session_id = ctx.session_id, block_id = ctx.block_id,
+            action = "agent_usage", session_id = ctx.session_id, block_id = ctx.block_id,
           }))
           return
         end
       end
     end
-    error("Install Usage on the session host or open it in a local tab.", 0)
+    error("Load Agent Usage on the session host or open it in a local tab.", 0)
   end
 
   rex.action{
-    name = "usage", title = "Show Agent Usage",
+    name = "agent_usage", title = "Show Agent Usage",
     args = { read_quotas = "object?" },
     run = function(ctx, args)
       if args and args.read_quotas then
@@ -118,7 +97,7 @@ local function register(module, collect)
           {timeout=14, stderr=false, env={PATH=rex.exec.login_path()}})
         return {rows=hostRows(result,true)}
       end
-      assert(ctx.session_id, "Open a Rex session to show Usage.")
+      assert(ctx.session_id, "Open a Rex session to show Agent Usage.")
       if ctx.server then return open_remote(ctx) end
       local view = rex.session.view{}
       local window = view and target(view, ctx.block_id)
@@ -293,9 +272,6 @@ def run(args, seconds=6, check=False, **kwargs):
         result.check_returncode()
     return result
 
-class RpcError(ValueError):
-    pass
-
 def frame(stream):
     size = 0
     while True:
@@ -312,13 +288,13 @@ def frame(stream):
     return stream.read(size)
 
 @contextmanager
-def rpc(cmd, framed=False, version=False, env=None):
-    with process(cmd,10,stdin=subprocess.PIPE,cwd=home,env=env) as proc:
+def rpc(cmd, framed=False):
+    with process(cmd,10,stdin=subprocess.PIPE,cwd=home) as proc:
         def call(i, method, params):
             request = dict(method=method)
             if i is not None:
                 request.update(id=i,params=params)
-            if framed or version:
+            if framed:
                 request["jsonrpc"] = "2.0"
             data = json.dumps(request).encode()
             if framed:
@@ -331,7 +307,7 @@ def rpc(cmd, framed=False, version=False, env=None):
                 msg = json.loads(frame(proc.stdout) if framed else proc.stdout.readline(1048576))
                 if msg.get("id")==i and "method" not in msg:
                     if msg.get("error"):
-                        raise RpcError(msg["error"].get("code"))
+                        raise ValueError()
                     return msg["result"]
         yield call
 
@@ -458,40 +434,30 @@ def agy_login(binary):
 def agy(a,binary):
     result = json.loads(run([binary,"usage","--json"],check=True,
                             env=dict(os.environ,AGY_CLI_DISABLE_AUTO_UPDATE="true")).stdout)
-    command = result.get("command",{})
-    if result.get("status","SUCCESS")!="SUCCESS" or command.get("name","usage")!="usage":
+    command = result["command"]
+    if result["status"]!="SUCCESS" or command["name"]!="usage":
         raise ValueError()
-    data = command.get("data",result)
-    a["plan"] = label(data.get("plan_tier") or data.get("planTier") or result.get("plan_tier"))
+    data = command["data"]
+    a["plan"] = label(data.get("plan_tier"))
     for group in data["groups"]:
         if not isinstance(group,dict):
             continue
         for w in group.get("buckets") or []:
             if not isinstance(w,dict) or w.get("disabled"):
                 continue
-            value = w.get("remaining_fraction",w.get("remainingFraction"))
+            value = w.get("remaining_fraction")
             if number(value) and 0<=value<=1:
                 window = w.get("window")
-                add(a,group.get("name") or group.get("display_name") or group.get("displayName"),
-                    {"weekly":"Week","five_hour":"5h"}.get(window,window),
-                    100-value*100,w.get("reset_time",w.get("resetTime")))
+                add(a,group.get("name"),"Week" if window=="weekly" else window,
+                    100-value*100,w.get("reset_time"))
 
 def copilot_login(call):
     call(0,"connect",{})
-    try:
-        auth = call(1,"account.getCurrentAuth",{}).get("authInfo") or {}
-        kind = auth.get("type")
-    except RpcError as exc:
-        if exc.args!=(-32601,):
-            raise
-        auth = call(2,"auth.getStatus",{})
-        if auth.get("isAuthenticated") is not True:
-            return account("Copilot",warning="Signed out")
-        kind = auth.get("authType")
+    auth = call(1,"account.getCurrentAuth",{}).get("authInfo")
     if not auth:
         return account("Copilot",warning="Signed out")
     # Never use a fallback gh CLI login or environment token as a Copilot account.
-    if kind not in ("user","account"):
+    if auth.get("type") not in ("user","account"):
         return account("Copilot",warning="No Copilot login")
     user = auth.get("copilotUser") or {}
     login = auth.get("login") or user.get("login")
@@ -505,22 +471,13 @@ def copilot_login(call):
     return a
 
 def copilot(a,call):
-    limits = call(3,"account.getQuota",{"cachePolicy":"refresh"} if config.get("refresh") else {})
+    limits = call(2,"account.getQuota",{"cachePolicy":"refresh"} if config.get("refresh") else {})
     details = limits.get("details") or {}
     if details.get("provider","copilot")!="copilot":
         a["warning"] = "Unsupported plan"
         return
     windows = {"PT5H":"5h","P1D":"Day","P1W":"Week","P7D":"Week","P1M":"Month","P30D":"30d"}
-    if "meters" in limits:
-        entries = limits["meters"]
-    else:
-        # Only the legacy quotaSnapshots contract guarantees calendar months.
-        entries = [dict(id=key,windowDuration="P1M",resetsAt=q.get("resetDate"),
-                        percentRemaining=q.get("remainingPercentage"),unlimited=q.get("isUnlimitedEntitlement"))
-                   for key,q in (limits.get("quotaSnapshots") or {}).items() if isinstance(q,dict)
-                   and (q.get("isUnlimitedEntitlement") or number(q.get("entitlementRequests"))
-                        and q["entitlementRequests"]>0)]
-    for w in entries or []:
+    for w in limits.get("meters") or []:
         if not isinstance(w,dict):
             continue
         group = label(w.get("id")).replace("_"," ")
@@ -574,47 +531,22 @@ def muse(binary):
 def grok(binary):
     a = account("Grok")
     env = dict(os.environ,GROK_DISABLE_AUTOUPDATER="1",NO_COLOR="1")
-    options = commands(binary,env)
-    if "usage" in options and "plan" in options["usage"].lower():
-        # Prevent launching the daemon or browser if the socket disappears.
-        sock = pathlib.Path(env.get("GROK_HOME",home/".grok"))/"agent-host-daemon/daemon.sock"
-        if not sock.is_socket():
-            return dict(a,warning="Service unavailable")
-        result = run(["/usr/bin/sandbox-exec","-p","(version 1)(allow default)(deny process-fork)",
-                      binary,"usage","--json"],cwd=home,env=env,check=True)
-        data = json.loads(result.stdout)
-        if data.get("status")!="ok" or data.get("partialFailure") is not None:
-            return dict(a,warning="No plan reading")
-        a["plan"] = label(data.get("plan"))
-        a["observed"] = now
-        window = {"weekly":"Week","monthly":"Month"}.get(data.get("period"))
-        if window:
-            add(a,"",window,data.get("usedPercent"),data.get("resetsAt"))
-    elif "grok" in options.get("agent","").lower() and "grok" in pathlib.Path(binary).name:
-        # Legacy usage reports sessions. ACP exposes billing without creating one.
-        help = run([binary,"agent","--help"],2,cwd=home,env=env,check=True).stdout
-        if "--no-leader" not in help or not re.search(r"(?m)^\s+stdio\b",help):
-            return dict(a,warning="Unsupported CLI")
-        with rpc([binary,"agent","--no-leader","stdio"],version=True,env=env) as call:
-            call(0,"initialize",{"protocolVersion":1,"clientCapabilities":{}})
-            data = call(1,"_x.ai/billing",{})
-        q = data.get("config") or {}
-        a["plan"] = label(data.get("subscription_tier"))
-        a["observed"] = now
-        p = q.get("currentPeriod") or {}
-        window = {"USAGE_PERIOD_TYPE_WEEKLY":"Week","USAGE_PERIOD_TYPE_MONTHLY":"Month"}.get(p.get("type"))
-        if window:
-            add(a,"",window,q.get("creditUsagePercent"),p.get("end"))
-        elif not p and not q.get("isUnifiedBillingUser"):
-            limit = (q.get("monthlyLimit") or {}).get("val")
-            used = (q.get("used") or {}).get("val")
-            if number(limit) and limit>0 and number(used):
-                add(a,"","Month",100*used/limit,q.get("billingPeriodEnd"))
-        cents = (q.get("prepaidBalance") or {}).get("val")
-        if type(cents)==int and cents>=0:
-            extra(a,"Prepaid",f"${cents/100:.2f}")
-    else:
+    if "plan" not in commands(binary,env).get("usage","").lower():
         return dict(a,warning="Unsupported CLI")
+    # Prevent launching the daemon or browser if the socket disappears.
+    sock = pathlib.Path(env.get("GROK_HOME",home/".grok"))/"agent-host-daemon/daemon.sock"
+    if not sock.is_socket():
+        return dict(a,warning="Service unavailable")
+    result = run(["/usr/bin/sandbox-exec","-p","(version 1)(allow default)(deny process-fork)",
+                  binary,"usage","--json"],cwd=home,env=env,check=True)
+    data = json.loads(result.stdout)
+    if data.get("status")!="ok" or data.get("partialFailure") is not None:
+        return dict(a,warning="No plan reading")
+    a["plan"] = label(data.get("plan"))
+    a["observed"] = now
+    window = {"weekly":"Week","monthly":"Month"}.get(data.get("period"))
+    if window:
+        add(a,"",window,data.get("usedPercent"),data.get("resetsAt"))
     return a
 
 def status(name,binary):
@@ -738,10 +670,6 @@ def ollama(a, data):
         end = (included.get("period") or {}).get("until")
         add(a,"","Month",100-left*100/total,end)
         extra(a,"Included",f"${left:.2f}",end)
-    for field,window in (("session","Session"),("weekly","Week")):
-        w = included.get(field) or {}
-        if number(w.get("remaining_percent")):
-            add(a,"",window,100-w["remaining_percent"],w.get("resets_at"))
     purchased = numeric((data.get("purchased") or {}).get("balance_usd"))
     if purchased is not None:
         extra(a,"Purchased",f"${purchased:.2f}")
@@ -861,7 +789,7 @@ def command(name):
 def login(name,binary):
     if name=="codex":
         with rpc([binary,"app-server"]) as call:
-            call(0,"initialize",{"clientInfo":{"name":"rex-usage","version":"1"}})
+            call(0,"initialize",{"clientInfo":{"name":"rex-agent-usage","version":"1"}})
             call(None,"initialized",None)
             yield codex_login(call),lambda a: codex(a,call)
     elif name=="copilot":
@@ -966,7 +894,7 @@ def native(name,binary):
         if settings.get(name):
             return account(provider,warning="Command not found")
         return None
-    folder = home/".cache/rex-usage"
+    folder = home/".cache/rex-agent-usage"
     folder.mkdir(parents=True,exist_ok=True,mode=0o700)
     with (folder/(name+".lock")).open("a") as lock:
         while True:
@@ -1246,27 +1174,27 @@ if not rex.block_type then return register(..., collect) end
 -- Rex also passes arguments to actions without a schema. Check before calling.
 local peer = [=[
 local id = assert(rex.call("server.status")).host_id
-if not id or id=="" or id==rex.args.origin or rex.args.id and id~=rex.args.id then
+if not id or id=="" or id==rex.args.origin or id~=rex.args.id then
   return {rows={{provider="Host", warning="Check device identity"}}}
 end
 local catalog = assert(rex.call("block_creator.list"))
 local installed = false
 for _,creator in ipairs(catalog.creators or {}) do
   for _,entry in ipairs(creator.flavors or {}) do
-    if entry.flavor=="org.entwining.usage" then installed=true end
+    if entry.flavor=="org.entwining.agent_usage" then installed=true end
   end
 end
 local menu = assert(rex.call("client.keymap"))
 for _, action in ipairs(menu.actions or {}) do
   local props = action.args and action.args.properties
   local read = props and props.read_quotas
-  if installed and action.name=="usage" and action.kind=="lua" and read and read.type=="object" then
-    local reply = rex.call("client.action", {action="usage", args={read_quotas={refresh=rex.args.refresh}}})
+  if installed and action.name=="agent_usage" and action.kind=="lua" and read and read.type=="object" then
+    local reply = rex.call("client.action", {action=action.name, args={read_quotas={refresh=rex.args.refresh}}})
     if reply and type(reply.result)=="table" then return reply.result end
     return {rows={{provider="Host", warning="Unavailable"}}}
   end
 end
-return {rows={{provider="Host", warning="Load Usage on this host"}}}
+return {rows={{provider="Host", warning="Load Agent Usage on this host"}}}
 ]=]
 
 -- rex -S <label> resolves names on the default server, even in a session on
@@ -1342,7 +1270,7 @@ local function deviceName()
   end
 end
 
-local Usage = rex.block_type{ name = flavor, title = "Usage" }
+local Usage = rex.block_type{ name = flavor, title = "Agent Usage" }
 local bold = rex.tui.style{ bold = true }
 local dim = rex.tui.style{ dim = true }
 local plans = { promax = "Pro Max", pro = "Pro", plus = "Plus", max_20x = "Ultra", ultra = "Ultra" }
@@ -1518,13 +1446,9 @@ local function populate(self,list)
     if active==host then self.filter=#hosts end
   end
   include(self.name or "Session host",o.id or "session")
-  if o.settings.peers then
-    for _,name in ipairs(o.settings.peers) do include(name,"label:"..name) end
-  else
-    setDevices(self,list)
-    for _,device in ipairs(self.devices) do
-      if device.id then include(device.name,device.id) end
-    end
+  setDevices(self,list)
+  for _,device in ipairs(self.devices) do
+    if device.id then include(device.name,device.id) end
   end
   local labels={Shared=true}
   for i=2,#hosts do labels[hosts[i].name]=true end
@@ -1576,11 +1500,6 @@ local function receive(self,pending,deadline)
   return changed
 end
 
--- A plugin timer lets the panel handle input while a command is running.
-local function schedule(self,fn)
-  if rex.after then rex.after(0,fn) else self:after(0,fn) end
-end
-
 local function refresh(self,manual)
   if self.loading then return end
   if manual and (self.nextRead or 0)>os.time() then
@@ -1595,7 +1514,7 @@ local function refresh(self,manual)
   end
   if manual then
     self.followSelection=true
-    if not self.options.settings.peers then populate(self,inventory(self)) end
+    populate(self,inventory(self))
   end
   local pending={}
   for i,host in ipairs(self.hosts) do
@@ -1611,8 +1530,7 @@ local function refresh(self,manual)
       if not self.loading then return end
       local cmd = i==1 and {"python3","-c",collect,query(self.options.settings,manual)}
         or {"rex","--autostart=false","-S",host.name,"--timeout","16s","do","--json","-e",peer,
-            "--args",rex.json.encode{refresh=manual,origin=self.options.id,
-              id=not self.options.settings.peers and host.id or nil}}
+            "--args",rex.json.encode{refresh=manual,origin=self.options.id,id=host.id}}
       host.job = rex.exec.start(cmd,opts)
     end
     local before=self.rows[self.selected]
@@ -1642,12 +1560,13 @@ local function refresh(self,manual)
     if loading.retry then refresh(self,false) end
     self:redraw()
   end
-  schedule(self,fetch)
+  -- A plugin timer lets the panel handle input while a command is running.
+  rex.after(0,fetch)
 end
 
 local function cancel(self)
   self.picker=nil
-  for _,entry in ipairs(self.devices or {}) do
+  for _,entry in ipairs(self.devices) do
     if entry.job then entry.job:kill() entry.job=nil end
   end
 end
@@ -1667,7 +1586,7 @@ function Usage:create()
   self.name=o.device or deviceName()
   self.rows,self.hosts,self.filter,self.selected,self.offset={},nil,0,1,0
   self.followSelection=false
-  populate(self,not o.peers and inventory(self))
+  populate(self,inventory(self))
   self:every(30,function() if not self.picker then self:redraw() end end)
   refresh(self,false)
 end
@@ -1745,7 +1664,7 @@ local function apply(self)
     picker.message="Waiting for quotas…"
     self.loading.ready=check
   else
-    schedule(self,check)
+    rex.after(0,check)
   end
 end
 
@@ -1820,7 +1739,7 @@ end
 
 local function press(self,key)
   if self.picker and key~="q" then return edit(self,key) end
-  if key=="d" and not self.detail and self.devices then
+  if key=="d" and not self.detail then
     local list=inventory(self)
     if list and (self.unavailable or list.otherServer) then
       populate(self,list)
@@ -2170,7 +2089,7 @@ function Usage:draw(s)
         tab(i,label)
       end
     end
-    if self.unavailable or self.devices and #self.devices>0 then
+    if self.unavailable or #self.devices>0 then
       local label=self.unavailable and "Retry" or "Devices"
       shortcut(w-3-width(label),2,"D",label,"d")
     end

@@ -880,14 +880,14 @@ rex.call=function(method,args)
   calls=calls+1
   return {result={rows={{provider="Claude"}}}}
 end
-assert(read().rows[1].warning=="Load Usage on this Mac")
+assert(read().rows[1].warning=="Load Usage on this host")
 menu.actions={action}
-assert(read().rows[1].warning=="Load Usage on this Mac")
+assert(read().rows[1].warning=="Load Usage on this host")
 action.args={properties={read_quotas={type="boolean"}}}
-assert(read().rows[1].warning=="Load Usage on this Mac")
+assert(read().rows[1].warning=="Load Usage on this host")
 action.args.properties.read_quotas.type="object"
 flavor.flavor="unrelated"
-assert(read().rows[1].warning=="Load Usage on this Mac")
+assert(read().rows[1].warning=="Load Usage on this host")
 flavor.flavor="org.entwining.usage"
 rex.args.id="changed"
 assert(read().rows[1].warning=="Check device identity")

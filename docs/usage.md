@@ -2,7 +2,7 @@
 
 After [loading the plugin](../README.md#agent_usage), press ⇧⌘P in a Rex tab and choose **Show Agent Usage**. Start with your existing CLI logins. Opening the panel can contact those providers.
 
-The Mac hosting the session runs the panel. If you open a Mac mini tab on a laptop, you see the mini’s accounts. Load the plugin on both Macs and [select the laptop](#compare-macs) to include its accounts too.
+The session host runs the panel. If you open a Mac mini tab on a laptop, you see the mini’s accounts. Load the plugin on both Macs and [select the laptop](#compare-hosts) to include its accounts too.
 
 You can use the same `init.lua` on each Mac. For example, to load all three plugins from a clone, use these lines.
 
@@ -14,23 +14,25 @@ require("rex-plugins.agent_usage")
 
 ## Read a quota
 
-Use ↑ and ↓ to move between accounts. Click a row or press → or Enter for its limits, reset times and balances. Press ← or Esc to go back. Q closes the panel. Times use the session Mac’s time zone.
+Use ↑ and ↓ to move between accounts. The highlight covers every model in the selected account. Click any of its rows or press → or Enter for details. Press ← or Esc to go back. Q closes the panel. Times use the session host’s time zone.
 
 In the account and device lists, ↑ and ↓ wrap at the ends. In details they scroll. The scroll wheel, Page Up and Page Down always stop at the ends.
 
 Check both the account limit and any limit for the model you want. For example, Claude can have weekly quota left while Fable has reached its own weekly limit.
 
-When accounts use other periods, such as a month, **Remaining** pairs each percentage with its period. A dash means a reading is missing or the window ended. A measured zero stays at 0%. **Updated** shows the age of the oldest reading on a list line and the observation time in details.
+When accounts use other periods, such as a month, **Remaining** pairs each percentage with its period. A dash means a reading is missing or the window ended. A measured zero stays at 0%. **Usage restricted** means Codex has blocked ordinary usage, even if a window has quota left.
 
-The footer shows when the window with the lowest percentage left resets. It skips windows without a reset time. **Usage restricted** means Codex has blocked ordinary usage, even if a window has quota left.
+The reset hint below the list picks the lowest percentage left among this account’s windows with a known future reset. A tie goes to the earlier reset. For example, **Gemini · Week · 65% left** refers to Gemini’s weekly quota, even if its five-hour quota resets sooner.
 
-In details, **Resets / Expires** shows when a limit resets or a balance expires. Usage groups Codex banked resets by expiry. **Expiry unknown** means the total includes resets without details. **Next** marks the earliest expiry in an imported total.
+**Updated** shows the age of the oldest reading on each list row. In details, it shows when the host read the quota. Consecutive windows in the same group share a timestamp only if the source and time match.
+
+**Resets / Expires** shows when a limit resets or a balance expires. Usage groups Codex banked resets by expiry. **Expiry unknown** means the total includes resets without details. **Next** marks the earliest expiry in an imported total.
 
 ## Refresh
 
-If you just switched accounts, press **R**. **Refresh all** checks every selected Mac, even in a filtered list or an account’s details. After a check finishes, the open panel waits ten seconds before accepting another refresh.
+If you just switched accounts, press **R**. **Refresh all** checks the session host and all selected hosts, even in a filtered list or an account’s details. After a check finishes, the open panel waits ten seconds before accepting another refresh.
 
-Usage remembers the last session’s results in memory. Reopen in that session within 30 seconds to see the same accounts without another login check. From 30 seconds to five minutes, Usage shows **Previous reading** while it checks again. It retries offline Macs on the next open.
+Usage remembers the last session’s results in memory. Reopen in that session within 30 seconds to see the same accounts without another login check. From 30 seconds to five minutes, Usage shows **Previous reading** while it checks again. It retries offline hosts on the next open.
 
 Each Mac caches Codex, Claude and Copilot results for five minutes and Antigravity and direct API results for fifteen. Check **Updated** to see when the quota was measured. Rate limits and other failures use the same interval. After a timeout or connection failure, try again in one minute.
 
@@ -48,17 +50,19 @@ Usage looks for installed commands and checks supported app bundles. **Desktop �
 - Muse Code reports allowances through `muse usage --json`. MiniMax reports plan windows through `mmx quota show --output json`. A cash balance alone does not tell you how much of a MiniMax plan remains.
 - Legacy Cursor and Devin CLIs can report a login without a quota. For those accounts, [choose a direct API](#direct-apis) or use a saved reading.
 
-## Compare Macs
+## Compare hosts
 
-Press **D** in the account list. **Session on** names the Mac that remembers your selection across tabs. It always checks its own accounts. The picker lists its other [Rex hosts](https://www.superlogical.com/rex/docs/reference/api#hostslist) with a label and a stable entry ID. It skips `pair://` routes and hosts known only to another Rex home.
+Press **D** in the account list to open **Devices**. **Session on** names the host that remembers your selection across tabs. Its own accounts are always included.
 
-Use ↑ and ↓ to move. Press **Space** or click a row to check or uncheck it. **A** selects or clears all Macs in the list. **Enter** saves. **Esc** or ← cancels. Only check Macs you trust.
+Choose which hosts to read quotas from. Press **Space** or click a row to toggle it. **A** selects or clears all entries. **Enter** saves. **Esc** or ← cancels. Other open panels pick up changes on refresh or reopen.
 
-New hosts start unchecked. Usage verifies each newly selected Mac before saving. If one is offline, uncheck it or try again later. To stop checking a Mac, uncheck it and save. Other open panels pick up the change on refresh or reopen.
+New hosts start unchecked. Usage verifies newly selected hosts before saving. If one is offline, uncheck it or try again later.
 
-Usage remembers a renamed entry if its Rex ID stays the same. Two names for one server count once. **Check device identity** means Usage could not match the server to the selected Mac. Verify the destination in Rex before clearing and reselecting it. **Load Usage on this Mac** means the destination needs a compatible plugin.
+Each selected host [chooses its own sources](#choose-sources) and returns masked accounts, comparison hashes, plans and readings. It never forwards the request to other hosts. Set `usage.share = false` on a host to withhold its readings.
 
-Each Mac [chooses its own sources](#choose-sources) and can reply even with no tabs open. A request returns that Mac’s masked accounts, comparison hashes, plans and readings. It never asks a third Mac for data. Set `usage.share = false` on a Mac to turn off replies with quota data from its Usage action.
+If **D** is missing, check the session host’s [Rex host list](https://www.superlogical.com/rex/docs/reference/api#hostslist) and [`usage.peers`](#upgrade-from-usagelua). The picker needs another host with a label and a stable entry ID. It skips `pair://` routes and hosts known only to another Rex home.
+
+Usage remembers a renamed entry if its Rex ID stays the same. Two names for one server count once. **Check device identity** means the server did not match the saved selection. Verify the destination in Rex before clearing and reselecting it. **Load Usage on this host** means the destination needs a compatible plugin.
 
 Use **All hosts** to compare accounts and Tab to see what each Mac reported. Two Macs signed into different Codex accounts get separate rows. Two Macs reporting the same Claude login and organization share one row marked **Shared**. Its newest active weekly reading can come from one Mac and its Fable reading from another. Details identify the source of each reading.
 

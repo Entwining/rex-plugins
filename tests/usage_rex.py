@@ -52,36 +52,71 @@ class RexUsage(unittest.TestCase):
         self.assertEqual(json.loads(rex("server","status","--json"))["pid"],server.pid)
         return rex,endpoint,wait_for
 
-    def test_reopen_and_refresh(self):
+    def setUp(self):
         # Rex plugin sockets can exceed the macOS path limit under $TMPDIR.
         tmp = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(tmp.cleanup)
-        home = Path(tmp.name)
-        peer,address,_ = self.server(home/"peer","")
-        rex,_,wait_for = self.server(home/"panel",
-            f'usage.device="Laptop"\nrex.host{{label="Studio",endpoint="{address}"}}\n')
+        self.home = Path(tmp.name)
+        self.data = self.home/"panel/sample.json"
+
+    def start(self, sample, config=""):
+        self.rex,_,self.wait_for = self.server(self.home/"panel",'usage.device="Laptop"\n'+config)
+        self.data.write_text(json.dumps(sample))
+        self.session = self.rex("new","Usage","--shell=none","--","/bin/sleep","120").strip()
+        self.show()
+
+    def panels(self):
+        blocks = json.loads(self.rex("block","ls","-s",self.session,"--json"))["blocks"]
+        return [b["block_id"] for b in blocks if b["flavor"]=="org.entwining.usage"]
+
+    def show(self):
+        self.rex("do","-s",self.session,"--origin","palette","usage")
+        self.panel, = self.wait_for(self.panels)
+        self.resize(84,19)
+
+    def resize(self, columns, rows):
+        size = json.dumps(dict(columns=columns,rows=rows))
+        self.rex("block","call","-s",self.session,"-b",self.panel,"resize",size)
+
+    def key(self, name):
+        self.rex("send-key","-s",self.session,"-b",self.panel,"--action","press",name)
+
+    def screen(self):
+        return self.rex("capture","-s",self.session,"-b",self.panel,"--trim")
+
+    def test_model_groups(self):
+        now = int(time.time())
+        observed = now-7200
+
+        def account(user,short,week):
+            return dict(kind="subscription",provider="agy",user=user+"@example.test",readAt=observed,windows=[
+                dict(pool="Gemini",name="5h",remaining=short,resetsAt=now+3600),
+                dict(pool="Gemini",name="Week",remaining=week,resetsAt=now+86400),
+                dict(pool="Claude and GPT Models",name="5h",remaining=100),
+                dict(pool="Claude and GPT Models",name="Week",remaining=100)])
+
+        self.start([account("alex",100,65),account("blair",15,44)])
+        self.wait_for(self.screen,lambda text: "Gemini · Week · 65% left" in text)
+        self.key("down")
+        self.wait_for(self.screen,lambda text: "Gemini · 5h · 15% left" in text)
+        self.key("right")
+        detail = self.wait_for(self.screen,lambda text: "Back" in text)
+        self.assertRegex(detail,r"Week +44%[^\n]*\n +─+\n +Claude \+ GPT")
+        self.assertEqual(detail.count(time.strftime("%m-%d %H:%M",time.localtime(observed))),2)
+        self.resize(38,12)
+        self.wait_for(self.screen,lambda text: "1/4" in text)
+        self.key("pagedown")
+        next_page = self.wait_for(self.screen,lambda text: "2/4" in text)
+        self.assertIn("Gemini · Week",next_page)
+        self.assertIn("2h ago",next_page)
+
+    def test_reopen_and_refresh(self):
+        peer,address,_ = self.server(self.home/"peer","")
         sample = dict(kind="subscription",provider="claude",user="demo@example.test",pin="work",
                       readAt="2026-01-01T00:00:00Z",windows=[dict(name="Week",remaining=74)])
-        data = home/"panel/sample.json"
-        data.write_text(json.dumps(sample))
-        (home/"peer/sample.json").write_text(json.dumps(dict(sample,windows=[dict(name="Week",remaining=61)])))
-        session = rex("new","Usage","--shell=none","--","/bin/sleep","120").strip()
-
-        def panels():
-            blocks = json.loads(rex("block","ls","-s",session,"--json"))["blocks"]
-            return [b["block_id"] for b in blocks if b["flavor"]=="org.entwining.usage"]
-
-        def show():
-            rex("do","-s",session,"--origin","palette","usage")
-            panel, = wait_for(panels)
-            rex("block","call","-s",session,"-b",panel,"resize",'{"columns":84,"rows":19}')
-            return panel
-
-        def key(name):
-            rex("send-key","-s",session,"-b",panel,"--action","press",name)
-
-        def screen():
-            return rex("capture","-s",session,"-b",panel,"--trim")
+        (self.home/"peer/sample.json").write_text(json.dumps(dict(sample,windows=[dict(name="Week",remaining=61)])))
+        self.start(sample,f'rex.host{{label="Studio",endpoint="{address}"}}\n')
+        wait_for,screen,key = self.wait_for,self.screen,self.key
 
         def reading(value):
             text = wait_for(screen,lambda text: "─"*80 in text and value in text)
@@ -93,7 +128,6 @@ class RexUsage(unittest.TestCase):
             footer = lines[-1]
             return divider,len(lines),footer.index("R " if "Q Close" in footer else "Enter "),len(footer)
 
-        panel = show()
         overview = reading("74%")
         self.assertRegex(overview, r"^ +Claude +de•• +Laptop +— +74%")
         baseline = layout(screen())
@@ -101,13 +135,15 @@ class RexUsage(unittest.TestCase):
         detail = wait_for(screen,lambda text: "Back" in text)
         self.assertRegex(detail, r"(?m)^ +Claude +Laptop · Magpie")
         self.assertEqual(layout(detail),baseline)
-        self.assertEqual(show(),panel)
+        panel = self.panel
+        self.show()
+        self.assertEqual(self.panel,panel)
         self.assertIn("Back",screen())
         key("q")
-        wait_for(panels,lambda ids: not ids)
+        wait_for(self.panels,lambda ids: not ids)
         sample["windows"][0]["remaining"] = 29
-        data.write_text(json.dumps(sample))
-        panel = show()
+        self.data.write_text(json.dumps(sample))
+        self.show()
         self.assertEqual(reading("74%"),overview)
         key("r")
         self.assertEqual(reading("29%"),overview.replace("74%","29%"))
@@ -128,8 +164,8 @@ class RexUsage(unittest.TestCase):
         self.assertIn("Studio",reading("61%"))
         self.assertEqual(json.loads(peer("server","status","--json"))["session_count"],0)
         key("q")
-        wait_for(panels,lambda ids: not ids)
-        panel = show()
+        wait_for(self.panels,lambda ids: not ids)
+        self.show()
         reading("61%")
         key("d")
         wait_for(screen,lambda text: "[x] Studio" in text)
@@ -138,7 +174,7 @@ class RexUsage(unittest.TestCase):
         reading("29%")
         self.assertNotIn("61%",screen())
         key("esc")
-        wait_for(panels,lambda ids: not ids)
+        wait_for(self.panels,lambda ids: not ids)
 
 
 if __name__=="__main__":

@@ -64,7 +64,7 @@ require("rex-plugins.agent_usage")
 
 Press → or Enter for details, ← or Esc to go back, R to refresh all accounts and Q to close. Running the action again returns to the same panel in that tab.
 
-To [compare accounts across Macs](docs/usage.md#compare-macs), load the plugin on each Mac. Press **D** in the account list to choose other Rex hosts. Each Mac uses its own logins, even with no tabs open.
+To [compare accounts across Rex hosts](docs/usage.md#compare-hosts), load the plugin on each host. Press **D** in the account list to choose which hosts to include. Each uses its own logins, even with no tabs open.
 
 When [upgrading from `usage.lua`](docs/usage.md#upgrade-from-usagelua), clones can keep their import. For single-file updates, download `agent_usage.lua`.
 

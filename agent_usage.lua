@@ -105,7 +105,7 @@ local function register(module, collect)
         end
       end
     end
-    error("Install Usage on the Mac hosting this session or open it in a local tab.", 0)
+    error("Install Usage on the session host or open it in a local tab.", 0)
   end
 
   rex.action{
@@ -1269,7 +1269,7 @@ for _, action in ipairs(menu.actions or {}) do
     return {rows={{provider="Host", warning="Unavailable"}}}
   end
 end
-return {rows={{provider="Host", warning="Load Usage on this Mac"}}}
+return {rows={{provider="Host", warning="Load Usage on this host"}}}
 ]=]
 
 -- The block has no rex.call on preview.2. Use the session server's own list,
@@ -1322,7 +1322,6 @@ local function macName()
     local name=result.stdout:gsub("%s+$",""):gsub("^.-’s ",""):gsub("^.-'s ","")
     if name~="" then return name end
   end
-  return "Session Mac"
 end
 
 local Usage = rex.block_type{ name = flavor, title = "Usage" }
@@ -1492,7 +1491,7 @@ local function populate(self,list)
     hosts[#hosts+1]=host
     if active==host then self.filter=#hosts end
   end
-  include(self.name,o.id or "session")
+  include(self.name or "Session host",o.id or "session")
   if o.settings.peers then
     for _,name in ipairs(o.settings.peers) do include(name,"label:"..name) end
   else
@@ -1851,6 +1850,33 @@ local width, clip = rex.text.width, rex.text.truncate
 local low = rex.tui.style{fg=3,bold=true}
 local empty = rex.tui.style{fg=1,bold=true}
 
+local function percentage(m)
+  local left=math.floor(m.left)
+  local label=left==0 and m.left>0 and "<1%" or left.."%"
+  return label,left<=5 and empty or left<=20 and low or nil
+end
+
+local function resetHint(row,space)
+  local limit
+  local now=os.time()
+  for _,m in ipairs(row.meters) do
+    if m.reset>now and (not limit or m.left<limit.left or m.left==limit.left and m.reset<limit.reset) then
+      limit=m
+    end
+  end
+  if not limit then return end
+  local label,when=limit.window,date(limit.reset)
+  local available=space-width(" resets "..when)
+  local room=available-width(label)-3
+  if #row.groups>1 and room>0 then
+    label=clip(groupName(limit.group),room,"…").." · "..label
+  end
+  local text=label.." · "..percentage(limit).." left    Resets "..when
+  if width(text)>space then text=clip(label,available,"…").." resets "..when end
+  local suffix=" · "..interval(limit.reset-now)
+  return width(text..suffix)<=space and text..suffix or text
+end
+
 local shade = { light="#dce6f4", dark="#394153" }
 local selected = rex.tui.style{bg=shade}
 local highlight = {
@@ -1924,8 +1950,8 @@ function Usage:draw(s)
     local picker=self.picker
     local index=picker.index
     local count=#self.devices
-    heading("Devices","Session on "..self.name,"")
-    put(1,4,"Read quotas from Macs you trust",dim)
+    heading("Devices",self.name and "Session on "..self.name or "","")
+    put(1,4,"Read quotas from selected hosts",dim)
     local first=math.max(1,index-space+1,math.min(picker.first or 1,index,count-space+1))
     picker.first,picker.space=first,space
     for i=first,math.min(count,first+space-1) do
@@ -1940,7 +1966,7 @@ function Usage:draw(s)
       if not picker.busy then hit(0,y,w,toggle,i) end
     end
     local problem=self.devices[index].problem
-    local help=problem=="self" and "Uncheck this Mac" or problem and "Uncheck this Mac or retry"
+    local help=problem=="self" and "Uncheck this host" or problem and "Uncheck this host or retry"
     message(picker.message or help,count>space and index.."/"..count)
     if count>1 and full then hint("↑↓","Move") end
     hint("Space",count>1 and w<46 and "" or "Toggle","space")
@@ -1959,9 +1985,7 @@ function Usage:draw(s)
       right(x-5,y,window,dim)
     end
     if not m or expired(m) then return right(x,y,"—",dim) end
-    local left=math.floor(m.left)
-    local label=left==0 and m.left>0 and "<1%" or left.."%"
-    right(x,y,label,left<=5 and empty or left<=20 and low or nil)
+    right(x,y,percentage(m))
   end
   local row=self.rows[self.selected]
   local warning=row and row.warning
@@ -1983,19 +2007,19 @@ function Usage:draw(s)
   local position
   if self.detail and row then
     local compact=w<72
-    if compact then space=math.floor(space/2) end
-    self.space=space
+    local stride=compact and 2 or 1
     local lines={}
+    local breaks=0
     local origin, mixed
     local function add(item,host)
       origin=origin or host
       if origin~=host then mixed=true end
+      if #lines>0 and lines[#lines].group~=item.group then breaks=breaks+1 end
       table.insert(lines,item)
     end
     for _,m in ipairs(row.meters) do add(m,m.source) end
     for _,e in ipairs(row.extras) do
       if e.expires==0 or e.expires>os.time() then
-        if not compact and #lines==#row.meters and #lines>0 then table.insert(lines,false) end
         add(e,row.source)
       end
     end
@@ -2006,11 +2030,13 @@ function Usage:draw(s)
     if row.note then plan=plan=="" and row.note or plan.." · "..row.note end
     local identity=row.alias and row.user~="" and row.alias.."  ·  "..row.user or row.alias or row.user
     heading(title,plan,identity)
-    self.maxOffset=math.max(0,#lines-space)
+    local separate=#lines*stride+breaks<=space
+    self.space=math.floor(space/stride)
+    self.maxOffset=math.max(0,#lines-self.space)
     self.offset=math.min(self.offset,self.maxOffset)
     local models=row.models and not compact
     local amount=compact and w-1 or math.max(40,w-36)
-    local source=models and math.min(17,amount-23) or 1
+    local source=models and 17 or 1
     local col=mixed and not compact and math.min(source+14,amount-12) or models and 19 or 1
     if not mixed and not models and not compact then amount=math.floor((w-13)/2) end
     local extras=#lines>#row.meters
@@ -2024,13 +2050,18 @@ function Usage:draw(s)
       right(w-1,4,"Updated",dim)
     end
     if #lines==0 then put(1,6,warning or "No readings",dim) end
-    local lastLine=math.min(#lines,self.offset+space)
+    local lastLine=math.min(#lines,self.offset+self.space)
+    local y=6
+    local previous
     for i=self.offset+1,lastLine do
       local item=lines[i]
-      local y=6+(i-self.offset-1)*(compact and 2 or 1)
-      if not item then
-        if i>self.offset+1 then put(0,y,divider,dim) end
-      elseif compact then
+      local same=previous and previous.group==item.group
+      if separate and previous and not same then
+        put(0,y,divider,dim)
+        y=y+1
+      end
+      local repeatTime=same and item.window and previous.source==item.source and previous.observed==item.observed
+      if compact then
         local host=item.source or row.source
         local group=item.group and item.group~="" and groupName(item.group).." · " or ""
         local name=group..(item.window or item.label)
@@ -2043,16 +2074,16 @@ function Usage:draw(s)
         local reset=item.window and (expired(item) and "Ended" or "Resets "..date(item.reset)) or expiry(item,true)
         if reset and width(reset..updated)+4>w then updated=age(observed) end
         if reset then put(1,y+1,reset,dim) end
-        right(w-1,y+1,updated,dim)
+        if not repeatTime then right(w-1,y+1,updated,dim) end
       elseif item.window then
-        if models and (i==self.offset+1 or lines[i-1].group~=item.group) then
+        if models and not same then
           put(1,y,clip(groupName(item.group),(mixed and source or col)-2))
         end
         if mixed then put(source,y,clip(item.source,col-source-1),dim) end
         put(col,y,clip(item.window,amount-col-5),dim)
         meter(amount,y,item)
         right(resets,y,expired(item) and "Ended" or date(item.reset),dim)
-        right(w-1,y,date(item.observed),dim)
+        if not repeatTime then right(w-1,y,date(item.observed),dim) end
       else
         local start=mixed and not models and col or 1
         local limit=mixed and models and source or amount-width(item.value)
@@ -2062,6 +2093,8 @@ function Usage:draw(s)
         right(resets,y,expiry(item) or "—",dim)
         right(w-1,y,date(row.observed),dim)
       end
+      previous=item
+      y=y+stride
     end
     if #lines==0 then footer=nil end
     if self.maxOffset>0 then position=lastLine.."/"..#lines end
@@ -2170,25 +2203,7 @@ function Usage:draw(s)
     if not row and dots then put(1,6,"Reading quotas"..dots,dim) end
     if row then
       if #row.groups==0 and row.warning==footer then footer=nil end
-      local nextLimit
-      for _,m in ipairs(row.meters) do
-        if m.reset>0 and not expired(m) and (not nextLimit or m.left<nextLimit.left or
-          (m.left==nextLimit.left and m.reset<nextLimit.reset)) then nextLimit=m end
-      end
-      if nextLimit and not footer then
-        local group=nextLimit.group=="" and "" or groupName(nextLimit.group)
-        local label=nextLimit.window=="Week" and "Weekly" or nextLimit.window
-        local when=date(nextLimit.reset)
-        local available=w-width(when)-width(" resets ")-2
-        if group~="" then
-          if width(group..label)+3>available then label=nextLimit.window end
-          local room=available-width(label)-3
-          if room>0 then label=clip(group,room,"…").." · "..label end
-        end
-        footer=clip(label,available,"…").." resets "..when
-        local suffix=" · "..interval(nextLimit.reset-os.time())
-        if width(footer..suffix)<=w-2 then footer=footer..suffix end
-      end
+      footer=footer or resetHint(row,w-2)
     end
     if #lines>space then position=self.selected.."/"..#self.rows end
   end

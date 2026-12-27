@@ -1,16 +1,19 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 
 
 class RexUsage(unittest.TestCase):
-    def server(self, home, config):
-        socket = home/"Library/Application Support/rex/server.sock"
+    def server(self, home, config, *, profile=None):
+        socket = home/("Library/Application Support/rex/server.sock" if sys.platform=="darwin"
+                       else ".local/state/rex/run/server.sock")
         socket.parent.mkdir(parents=True)
         endpoint = socket.as_uri().replace("file://","unix://")
         shutil.copyfile(Path(__file__).resolve().parents[1]/"agent_usage.lua",home/"agent_usage.lua")
@@ -19,7 +22,7 @@ class RexUsage(unittest.TestCase):
         binary = shutil.which("rex")
         self.assertIsNotNone(binary,"Install the Rex CLI to run this test")
         path = str(Path(binary).parent)+os.pathsep+os.defpath
-        env = dict(HOME=str(home),TMPDIR=str(home),PATH=path,SHELL="/bin/sh")
+        env = dict(HOME=str(profile or home),TMPDIR=str(home),PATH=path,SHELL="/bin/sh")
         server = subprocess.Popen([binary,"server","run","--log-level","warn","--listen",endpoint,"--restore=false",
                                    "--config",str(home/"init.lua"),"--state-dir",str(home/"state")],
                                   cwd=home,env=env,stdout=subprocess.DEVNULL)
@@ -83,6 +86,56 @@ class RexUsage(unittest.TestCase):
 
     def screen(self):
         return self.rex("capture","-s",self.session,"-b",self.panel,"--trim")
+
+    def test_other_server_with_the_same_host_label(self):
+        profile = self.home/"panel"
+        self.server(profile,'rex.host{label="Studio",endpoint="unix:///default-peer"}')
+        self.rex,_,self.wait_for = self.server(self.home/"other",
+            'rex.host{label="Studio",endpoint="unix:///other-peer"}',profile=profile)
+        self.data.write_text("[]")
+        self.session = self.rex("new","Other","--shell=none","--","/bin/sleep","120").strip()
+        self.show()
+        self.wait_for(self.screen,lambda text: "Devices need the default server" in text)
+        self.key("d")
+        self.assertNotIn("Studio",self.screen())
+
+    def test_simultaneous_saves(self):
+        config = ""
+        for name in ("Desk","Studio"):
+            _,address,_ = self.server(self.home/name,"")
+            config += f'rex.host{{label="{name}",endpoint="{address}"}}\n'
+        self.start([],config)
+        self.key("d")
+        self.wait_for(self.screen,lambda text: "[ ] Studio" in text)
+        self.key("a")
+        self.key("enter")
+        self.wait_for(self.screen,lambda text: "Q Close" in text and "Studio" in text)
+
+        other = RexUsage()
+        other.rex,other.wait_for = self.rex,self.wait_for
+        other.session = self.rex("new","Other","--shell=none","--","/bin/sleep","120").strip()
+        other.show()
+        for panel in (self,other):
+            panel.key("d")
+            panel.wait_for(panel.screen,lambda text: "[x] Studio" in text and "[x] Desk" in text)
+        self.key("space")
+        other.key("down")
+        other.key("space")
+
+        def save(panel):
+            panel.key("enter")
+            text = panel.wait_for(panel.screen,lambda s: "Q Close" in s or "Not saved" in s or "Devices changed" in s)
+            return "Q Close" in text
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            saved = list(pool.map(save,(self,other)))
+        self.assertEqual(sum(saved),1)
+        loser = other if saved[0] else self
+        loser.key("esc")
+        loser.wait_for(loser.screen,lambda text: "Q Close" in text)
+        loser.key("d")
+        picker = loser.wait_for(loser.screen,lambda text: "[ ]" in text)
+        self.assertIn("[x] Studio" if saved[0] else "[x] Desk",picker)
 
     def test_model_groups(self):
         now = int(time.time())
@@ -173,7 +226,17 @@ class RexUsage(unittest.TestCase):
         self.assertEqual(json.loads(peer("server","status","--json"))["session_count"],0)
         key("q")
         wait_for(self.panels,lambda ids: not ids)
+        selection, = (self.home/"panel").rglob("agent-usage-*.json")
+        saved = selection.read_bytes()
+        selection.write_text("{")
         self.show()
+        failed = wait_for(screen,lambda text: "D Retry" in text)
+        self.assertIn("Session host only",failed)
+        self.assertNotIn("61%",failed)
+        selection.write_bytes(saved)
+        key("d")
+        wait_for(screen,lambda text: "[x] Studio" in text)
+        key("esc")
         reading("61%")
         key("d")
         wait_for(screen,lambda text: "[x] Studio" in text)

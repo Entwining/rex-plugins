@@ -29,7 +29,6 @@ local function hostRows(result, localHost)
 end
 
 local function register(module, collect)
-  -- A clone can still import the old symlink. Both spellings configure one action.
   local settings = {}
   if module=="rex-plugins.usage" or module=="rex-plugins.agent_usage" then
     package.loaded["rex-plugins.usage"] = settings
@@ -137,9 +136,7 @@ local function register(module, collect)
       local server = rex.call("server.status")
       if server then
         options.id = server.host_id
-        for _,listener in ipairs(server.listeners or {}) do
-          if listener.transport=="unix" then options.socket=listener.endpoint break end
-        end
+        options.instance = server.instance_id
       end
       local size = ctx.block_id and rex.block.call("com.superlogical.terminal", "size", { block_id = ctx.block_id })
       local w = math.min(0.96, 88 / (size and size.columns or 120))
@@ -1272,15 +1269,28 @@ end
 return {rows={{provider="Host", warning="Load Usage on this host"}}}
 ]=]
 
--- The block has no rex.call on preview.2. Use the session server's own list,
--- not the CLI's merged home list, which can include another device's pairings.
+-- rex -S <label> resolves names on the default server, even in a session on
+-- another socket. Only offer its own entries when it hosts this panel.
 local directory = [=[
 local server = assert(rex.call("server.status"))
+if server.instance_id~=rex.args.instance then
+  assert(not rex.args.save)
+  return {devices={},otherServer=true}
+end
 assert(server.host_id==rex.args.id)
 local list = assert(rex.call("hosts.list"))
-local folder = rex.fs.home_dir().."/Library/Application Support/rex"
+local home = rex.fs.home_dir()
+local folder = home.."/Library/Application Support/rex"
+if not rex.fs.exists("/System/Library") then
+  local state = os.getenv("XDG_STATE_HOME") or ""
+  folder = (state:match("^/") and state or home.."/.local/state").."/rex"
+end
 local path = folder.."/agent-usage-"..server.host_id..".json"
-local stored = rex.fs.exists(path) and rex.json.decode(assert(rex.fs.read(path))) or {}
+local stored = {}
+if rex.fs.exists(path) then
+  local data = assert(rex.fs.read(path))
+  stored = assert(rex.json.decode(data))
+end
 local revision = stored.revision or 0
 local devices, saved = {}, {}
 if rex.args.save then assert(rex.args.hash==list.hash and rex.args.revision==revision) end
@@ -1309,15 +1319,23 @@ return {devices=devices,hash=list.hash,revision=revision}
 
 local function inventory(self,save)
   local o=self.options
-  if not o.socket or not o.id or o.id=="" then return end
-  local args={id=o.id,save=save,hash=self.hash,revision=self.revision}
-  local result=rex.exec({"rex","--autostart=false","-S",o.socket,"do","--json","-e",directory,
-    "--args",rex.json.encode(args)}, {timeout=2,stderr=false,env={PATH=rex.exec.login_path()}})
+  if not o.instance or not o.id or o.id=="" then return {devices={}} end
+  local args={id=o.id,instance=o.instance,save=save,hash=self.hash,revision=self.revision}
+  local cmd={"/usr/bin/env","-u","REX_SERVER","rex","--autostart=false","do","--json","-e",directory,
+    "--args",rex.json.encode(args)}
+  local opts={timeout=2,stderr=false,env={PATH=rex.exec.login_path()}}
+  -- The plugin shares locks across panels. Each rex do process has its own locks.
+  local lock=save and rex.lock(flavor..".devices")
+  if save and not lock then return end
+  local result=rex.exec(cmd,opts)
+  if lock then lock:release() end
   return decoded(result)
 end
 
-local function macName()
-  local result=rex.exec({"/usr/sbin/scutil","--get","ComputerName"},{timeout=1,stderr=false})
+local function deviceName()
+  local opts={timeout=1,stderr=false}
+  local result=rex.exec({"/usr/sbin/scutil","--get","ComputerName"},opts)
+  if not result or not result.ok then result=rex.exec({"uname","-n"},opts) end
   if result and result.ok then
     local name=result.stdout:gsub("%s+$",""):gsub("^.-’s ",""):gsub("^.-'s ","")
     if name~="" then return name end
@@ -1479,6 +1497,7 @@ end
 local function setDevices(self,list)
   self.devices=list and list.devices or {}
   self.hash,self.revision=list and list.hash,list and list.revision
+  self.otherServer=list and list.otherServer
   self.unavailable=not list
 end
 
@@ -1617,9 +1636,10 @@ local function refresh(self,manual)
         end
       end
     end
-    local ready=self.loading.ready
+    local loading=self.loading
     self.loading, self.nextRead = false, os.time()+10
-    if ready then ready() end
+    if loading.ready then loading.ready() end
+    if loading.retry then refresh(self,false) end
     self:redraw()
   end
   schedule(self,fetch)
@@ -1644,7 +1664,7 @@ end
 function Usage:create()
   local o=self.options.settings
   self.aliases=o.aliases or {}
-  self.name=o.device or macName()
+  self.name=o.device or deviceName()
   self.rows,self.hosts,self.filter,self.selected,self.offset={},nil,0,1,0
   self.followSelection=false
   populate(self,not o.peers and inventory(self))
@@ -1652,11 +1672,16 @@ function Usage:create()
   refresh(self,false)
 end
 
+local function selectDevice(entry,checked)
+  entry.checked=checked
+  if not checked then entry.id=nil end
+  entry.problem=nil
+end
+
 local function toggle(self,i)
   local entry=self.devices[i]
   self.picker.index,self.picker.message=i,nil
-  entry.checked=not entry.checked
-  entry.problem=nil
+  selectDevice(entry,not entry.checked)
 end
 
 local function apply(self)
@@ -1688,11 +1713,13 @@ local function apply(self)
         if self.picker~=picker then return end
         entry.job=nil
         local id=entry.id or data and data.id
-        if not id or id=="" or entry.expected and entry.expected~=id or id==self.options.id then
-          entry.problem=id==self.options.id and "self" or "unknown"
+        if not id or id=="" then entry.problem="unknown"
+        elseif id==self.options.id then entry.problem="self"
+        elseif entry.expected and entry.expected~=id then entry.problem="changed"
+        else entry.problem=nil end
+        if entry.problem then
           failed=failed or i
         else
-          entry.problem=nil
           save[entry.name]=id
         end
       end
@@ -1740,7 +1767,7 @@ local function edit(self,key,scroll)
   elseif key=="a" then
     local selectAll=not allChecked(self.devices)
     picker.message=nil
-    for _,entry in ipairs(self.devices) do entry.checked,entry.problem=selectAll,nil end
+    for _,entry in ipairs(self.devices) do selectDevice(entry,selectAll) end
   elseif key=="enter" then apply(self)
   end
 end
@@ -1794,7 +1821,13 @@ end
 local function press(self,key)
   if self.picker and key~="q" then return edit(self,key) end
   if key=="d" and not self.detail and self.devices then
-    setDevices(self,inventory(self))
+    local list=inventory(self)
+    if list and (self.unavailable or list.otherServer) then
+      populate(self,list)
+      if self.loading then self.loading.retry=true else refresh(self,false) end
+    else
+      setDevices(self,list)
+    end
     if #self.devices==0 then return end
     self.picker={index=1}
     for _,entry in ipairs(self.devices) do entry.checked,entry.problem=entry.id~=nil,nil end
@@ -1959,7 +1992,7 @@ function Usage:draw(s)
     local picker=self.picker
     local index=picker.index
     local count=#self.devices
-    heading("Devices",self.name and "Session on "..self.name or "","")
+    heading("Devices",self.name and "Session on "..self.name or "Session host","")
     put(1,4,"Read quotas from selected hosts",dim)
     local first=math.max(1,index-space+1,math.min(picker.first or 1,index,count-space+1))
     picker.first,picker.space=first,space
@@ -1968,14 +2001,16 @@ function Usage:draw(s)
       local entry=self.devices[i]
       focus(y,i==index)
       put(1,y,entry.checked and "[x]" or "[ ]")
-      local note=entry.problem=="self" and "Hosts this session" or entry.problem and "Cannot verify"
+      local note=entry.problem=="self" and "Hosts this session" or entry.problem=="changed" and "Identity changed"
+        or entry.problem and "Cannot verify"
       put(5,y,clip(entry.name,w-6-(note and width(note)+1 or 0),"…"))
       if note then right(w-1,y,note) end
       shaded=false
       if not picker.busy then hit(0,y,w,toggle,i) end
     end
     local problem=self.devices[index].problem
-    local help=problem=="self" and "Uncheck this host" or problem and "Uncheck this host or retry"
+    local help=problem=="self" and "Uncheck this host" or problem=="changed" and "Check this host in Rex"
+      or problem and "Uncheck this host or retry"
     message(picker.message or help,count>space and index.."/"..count)
     if count>1 and full then hint("↑↓","Move") end
     hint("Space",count>1 and w<46 and "" or "Toggle","space")
@@ -2213,6 +2248,12 @@ function Usage:draw(s)
     if row then
       if #row.groups==0 and row.warning==footer then footer=nil end
       footer=footer or resetHint(row,w-2,self.resetWidth)
+    end
+    if self.otherServer then
+      footer="Devices need the default server"
+    elseif self.unavailable then
+      footer="Device list unavailable"
+      if #self.hosts==1 then footer=small and "Session host only" or "Session host only · "..footer end
     end
     if #lines>space then position=self.selected.."/"..#self.rows end
   end

@@ -66,6 +66,6 @@ Press → or Enter for details, ← or Esc to go back, R to refresh all accounts
 
 To [compare accounts across Rex hosts](docs/usage.md#compare-hosts), load the plugin on each host. Press **D** in the account list to choose which hosts to include. Each uses its own logins, even with no tabs open.
 
-When [upgrading from `usage.lua`](docs/usage.md#upgrade-from-usagelua), clones can keep their import. For single-file updates, download `agent_usage.lua`.
+When [upgrading from `usage.lua`](docs/usage.md#upgrade-from-usagelua), keep your existing import, download URL and shortcuts.
 
-Requires [Rex Server 1.1.0-preview.2](https://www.superlogical.com/rex/changelog) or later wherever you load Usage and Python 3.9+ on each Mac.
+Requires [Rex Server 1.1.0-preview.2](https://www.superlogical.com/rex/changelog) or later and Python 3.9+ on each host.

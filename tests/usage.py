@@ -1196,7 +1196,7 @@ bottom()
         directory = PLUGIN.split("local directory = [=[")[1].split("]=]")[0]
         self.check_config(self.home,"local function directory()\n"+directory+'''
 end
-local panel={on={},options={id="home",socket="unix:///test",settings={}},
+local panel={on={},options={id="home",instance="here",settings={}},
   every=function() end,redraw=function() end}
 rex.block_type=function() return panel end
 local bold={}
@@ -1210,12 +1210,12 @@ local routes={hash="1",hosts={
   {id="d",label="Other"}, {id="e",label="Self",host_id="home"},
   {id="f",label="Pair",endpoints={"pair://elsewhere"}}, {label="No ID"},
 }}
-local stored
+local stored,unavailable
 rex.fs={home_dir=function() return "/home" end,mkdir=function() return true end,
-  exists=function() return stored~=nil end,read=function() return stored end,
+  exists=function(path) return path=="/System/Library" or stored~=nil end,read=function() return stored end,
   write=function(_,value) stored=value return true end}
 rex.call=function(method)
-  if method=="server.status" then return {host_id="home"} end
+  if method=="server.status" then return {host_id="home",instance_id="here"} end
   assert(method=="hosts.list")
   return routes
 end
@@ -1239,7 +1239,7 @@ rex.exec=setmetatable({login_path=function() return "" end,start=function(cmd)
   return {running=function() return false end,wait=function() return response(data) end}
 end},{__call=function(_,cmd)
   if cmd[1]=="/usr/sbin/scutil" then return {ok=true,stdout="My’s Laptop"} end
-  assert(cmd[4]==panel.options.socket)
+  if unavailable then return {ok=false,timed_out=true} end
   rex.args=rex.json.decode(cmd[#cmd])
   return response(directory())
 end})
@@ -1326,15 +1326,39 @@ assert(not panel.picker and #panel.hosts==1 and #panel.rows==1)
 panel:create()
 assert(#panel.hosts==2 and #panel.rows==2 and reads.mini==3)
 
--- Cancel a queued save while the panel is checking quotas.
+ids.Mini="studio"
+keys("d","down","down","space","space","enter")
+assert(panel.picker and panel.devices[3].problem=="changed" and not reads.studio)
+keys("esc")
+routes.hosts[3].host_id=nil
+keys("d","down","down","space","space","enter")
+assert(not panel.picker and reads.studio==1 and rex.json.decode(stored).c=="studio")
+
+unavailable=true
+panel.nextRead=0
+keys("r")
+assert(panel.unavailable and #panel.rows==1 and reads.studio==1)
+unavailable=false
+keys("d","esc")
+assert(not panel.unavailable and #panel.rows==2 and panel.hosts[2].id=="studio")
+
 local pending
 rex.after=function(_,fn) pending=fn end
+unavailable=true
+panel.nextRead=0
+keys("r")
+unavailable=false
+keys("d","esc")
+pending()
+pending()
+assert(panel.hosts[2].id=="studio" and reads.studio==3)
+
 panel.nextRead=0
 keys("r","d","down","down","space","enter")
 assert(panel.picker.busy)
 keys("esc")
 pending()
-assert(not panel.picker and #panel.rows==2 and rex.json.decode(stored).revision==7)
+assert(not panel.picker and #panel.rows==2 and rex.json.decode(stored).revision==8)
 ''')
 
     @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex layout checks run separately")
@@ -1355,7 +1379,11 @@ require("rex-plugins.agent_usage")
         for module in ("agent_usage","usage"):
             layout = self.home/module
             layout.mkdir()
-            shutil.copyfile(ROOT/"agent_usage.lua",layout/(module+".lua"))
+            source = ROOT/(module+".lua")
+            self.assertFalse(source.is_symlink(), "GitHub raw downloads contain only the link target")
+            self.assertTrue(source.read_bytes()==(ROOT/"agent_usage.lua").read_bytes(),
+                            "Copy agent_usage.lua to usage.lua for existing download URLs")
+            shutil.copyfile(source,layout/source.name)
             result = self.check_config(layout,f'require("{module}")\n')
             self.assertEqual([a["name"] for a in result["actions"]],["usage"])
             self.assertFalse(result["bindings"])

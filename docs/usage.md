@@ -38,7 +38,7 @@ If you just switched accounts, press **R**. **Refresh all** checks the session h
 
 Usage remembers the last session’s results in memory. Reopen in that session within 30 seconds to see the same accounts without another login check. From 30 seconds to five minutes, Usage shows **Previous reading** while it checks again. It retries offline hosts on the next open.
 
-Each Mac caches Codex, Claude and Copilot results for five minutes and Antigravity and direct API results for fifteen. Check **Updated** to see when the quota was measured. Rate limits and other failures use the same interval. After a timeout or connection failure, try again in one minute.
+Each host caches Codex, Claude and Copilot results for five minutes and Antigravity and direct API results for fifteen. Check **Updated** to see when the quota was measured. Rate limits and other failures use the same interval. After a timeout or connection failure, try again in one minute.
 
 **Cached** means Usage reused a previous check. **Last known** marks an older sample after a failed check or an expired OpenUsage snapshot.
 
@@ -60,31 +60,41 @@ Press **D** in the account list to open **Devices**. **Session on** names the ho
 
 Choose which hosts to read quotas from. Press **Space** or click a row to toggle it. **A** selects or clears all entries. **Enter** saves. **Esc** or ← cancels. Other open panels pick up changes on refresh or reopen.
 
-New hosts start unchecked. Usage verifies newly selected hosts before saving. If one is offline, uncheck it or try again later.
+New hosts start unchecked. Usage verifies newly selected hosts before saving. If one is offline, uncheck it or try again later. Two names for one server count once. Renaming an entry keeps the selection if the Rex entry ID stays the same.
 
 Each selected host [chooses its own sources](#choose-sources) and returns masked accounts, comparison hashes, plans and readings. It never forwards the request to other hosts. Set `usage.share = false` on a host to withhold its readings.
 
-If **D** is missing, check the session host’s [Rex host list](https://www.superlogical.com/rex/docs/reference/api#hostslist) and [`usage.peers`](#upgrade-from-usagelua). The picker needs another host with a label and a stable entry ID. It skips `pair://` routes and hosts known only to another Rex home.
+Use **All hosts** to compare accounts and Tab to see what each host reported. Two Macs signed into different Codex accounts get separate rows. Two Macs reporting the same Claude login and organization share one row marked **Shared**. Its newest active weekly reading can come from one Mac and its Fable reading from another. Details identify the source of each reading.
 
-Usage remembers a renamed entry if its Rex ID stays the same. Two names for one server count once. **Check device identity** means the server did not match the saved selection. Verify the destination in Rex before clearing and reselecting it. **Load Usage on this host** means the destination needs a compatible plugin.
+Usage combines readings only when the provider, email and account or organization ID match. Antigravity and saved files stay separate on each host.
 
-Use **All hosts** to compare accounts and Tab to see what each Mac reported. Two Macs signed into different Codex accounts get separate rows. Two Macs reporting the same Claude login and organization share one row marked **Shared**. Its newest active weekly reading can come from one Mac and its Fable reading from another. Details identify the source of each reading.
+### If a host is missing
 
-Usage combines readings across Macs only when the provider, email and account or organization ID match. Different organizations stay separate even with the same email. Antigravity and saved files stay separate on each Mac.
+The picker uses the default Rex server’s [own host list](https://www.superlogical.com/rex/docs/reference/api#hostslist). It skips `pair://` routes and entries without a stable ID. If **D** is missing, check that the default server hosts the session and that [`usage.peers`](#upgrade-from-usagelua) is unset.
+
+| Message | What to do |
+| --- | --- |
+| **D Retry** | Press D to reload the saved selection. If the list was unavailable on open or refresh, only the session host was queried. |
+| **Devices changed** or **Not saved** | Press Esc, then D to see the latest selection before editing again. |
+| **Check device identity** | Verify the destination in Rex. If the change was intentional, uncheck the host, check it again and press Enter. |
+| **Identity changed** | The server differs from the one Rex expects. Check the host entry in Rex before retrying. |
+| **Load Usage on this host** | Load a compatible version of the plugin on the destination. |
 
 ## Upgrade from `usage.lua`
 
-Clones keep `require("rex-plugins.usage")` through a symlink. For a single-file install, download `agent_usage.lua` and use `require("agent_usage")`, or save the new file as `usage.lua` to keep your old import. Existing shortcuts still call `usage`.
+Both filenames contain the same plugin. Clones can keep `require("rex-plugins.usage")`. Single-file installs can keep downloading `usage.lua` and calling `require("usage")`. Existing shortcuts still call `usage`.
 
-An explicit `usage.peers` still checks the named hosts and replaces the device picker. To switch to the picker, remove that setting, run `rex config reload` and reopen the panel. The first time you save a selection, Usage stores the Rex entry and server IDs under `~/Library/Application Support/rex/` on the session host.
+An explicit `usage.peers` list replaces the device picker. Rex resolves those names just as it does for `rex -S`. To switch to the picker, remove that setting, run `rex config reload` and reopen the panel.
+
+Usage saves the selected entry and server IDs on the session host under `~/Library/Application Support/rex/` on macOS or `$XDG_STATE_HOME/rex/` on Linux (default `~/.local/state/rex/`).
 
 ## Optional settings
 
 Replace the import with `local usage = require("rex-plugins.agent_usage")` or `local usage = require("agent_usage")` for a single file. Add settings below it, then run `rex config reload`.
 
-To name an account, copy the agent name and masked email from details. An alias applies to every matching row across all Macs, even when two accounts have the same masked email. Labels never determine whether accounts share a quota.
+To name an account, copy the agent name and masked email from details. An alias applies to every matching row across all hosts, even when two accounts have the same masked email. Labels never determine whether accounts share a quota.
 
-`device` overrides the computer name shown when this Mac hosts the tab. If Antigravity omits the plan, `agy` supplies a label for that Mac. Check it after switching logins.
+`device` overrides the computer name or hostname shown when this host runs the session. If Antigravity omits the plan, `agy` supplies a label for that host. Check it after switching logins.
 
 ```lua
 usage.device = "Laptop"
@@ -102,15 +112,15 @@ Set a source to `true` to include it or `false` to skip it. For example, to add 
 usage.sources = { go = true, claude = false }
 ```
 
-Set `usage.sources = { auto = false, codex = true }` to check only Codex or `usage.sources = { auto = false }` to read only the files in `snapshots`. If a Mac shows **Invalid sources**, check the spelling of every source on that Mac, including disabled ones.
+Set `usage.sources = { auto = false, codex = true }` to check only Codex or `usage.sources = { auto = false }` to read only the files in `snapshots`. If a host shows **Invalid sources**, check the spelling of every source on that host, including disabled ones.
 
 ### Direct APIs
 
 With discovery on, selecting `cursor-api`, `devin-api`, `minimax` or `minimax-cn` replaces the corresponding automatic CLI check. Include the CLI name explicitly to run both, as in `{ ["cursor-api"] = true, cursor = true }`.
 
-Direct API queries require curl 8.3 or later. Enable a source only if the Rex server on that Mac already has a credential for the listed service and region. Usage sends it to that service, even if your agent uses a proxy. Keep credentials out of `init.lua`. Usage does not import browser sessions or search for keys in other apps. A service can change or retire a private endpoint.
+Direct API queries require curl 8.3 or later. Enable a source only if the Rex server on that host already has a credential for the listed service and region. Usage sends it to that service, even if your agent uses a proxy. Keep credentials out of `init.lua`. Usage does not import browser sessions or search for keys in other apps. A service can change or retire a private endpoint.
 
-| Source | Plan or account | Environment on the Mac running the query |
+| Source | Plan or account | Environment on the host running the query |
 | --- | --- | --- |
 | `go` | [OpenCode Go](https://opencode.ai/docs/console/go/#usage) | `OPENCODE_GO_API_KEY` |
 | `zai` | Z.ai Coding Plan | `Z_AI_API_KEY` |
@@ -122,7 +132,7 @@ Direct API queries require curl 8.3 or later. Enable a source only if the Rex se
 | `cursor-api` | Cursor individual plan on api2.cursor.sh | `CURSOR_ACCESS_TOKEN` |
 | `devin-api` | Devin daily and weekly quotas on app.devin.ai | `DEVIN_BEARER_TOKEN` and `DEVIN_ORGANIZATION` (an `org_` ID) |
 
-API readings stay separate across Macs. A matching plan or CLI login alone cannot prove that an API key belongs to that account.
+API readings stay separate across hosts. A matching plan or CLI login alone cannot prove that an API key belongs to that account.
 
 ### Saved readings
 

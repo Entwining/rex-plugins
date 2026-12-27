@@ -16,9 +16,11 @@ The footer shows when the lowest remaining percentage resets, among windows with
 
 ## Refresh
 
-**Refresh all** (R) checks every account on every configured Mac. Selecting a host or opening an account changes what you see. The next check is available ten seconds after the last one finishes. Check **Updated** to see when the quota was measured.
+If you just switched accounts, press **R**. **Refresh all** checks every configured Mac, even in a filtered list or an account’s details. After a check finishes, the open panel waits ten seconds before accepting another refresh.
 
-Each Mac caches Codex, Claude and Copilot results for five minutes and Antigravity and direct API results for fifteen. Rate limits and other failures use the same interval. After a timeout or connection failure, try again in one minute.
+Usage remembers the last session’s results in memory. Reopen in that session within 30 seconds to see the same accounts without another login check. From 30 seconds to five minutes, Usage shows **Previous reading** while it checks again. It retries offline Macs on the next open.
+
+Each Mac caches Codex, Claude and Copilot results for five minutes and Antigravity and direct API results for fifteen. Check **Updated** to see when the quota was measured. Rate limits and other failures use the same interval. After a timeout or connection failure, try again in one minute.
 
 **Cached** means Usage reused a previous check. **Last known** marks an older sample after a failed check or an expired OpenUsage snapshot.
 
@@ -38,13 +40,13 @@ Usage looks for installed commands and checks supported app bundles. **Desktop �
 
 Add optional settings after `local usage = require("rex-plugins.usage")` in `init.lua`, then run `rex config reload`. Use `require("usage")` for a single-file install.
 
-Set `usage.peers` to the other Macs you trust, using their exact names from `rex hosts`. List each once. If you sync `init.lua`, leave the current Mac out of its own list.
+Load Usage on each Mac. On the Mac hosting your tab, list each trusted peer once, using its exact name from `rex hosts`. If you sync `init.lua`, leave the current Mac out of its own list.
 
 ```lua
 usage.peers = { "Mac Mini", "Studio" }
 ```
 
-Keep a Rex session open on each peer. A Mac that only supplies readings needs no plugin. The panel sends the collector to each peer, which runs it with Python and returns masked accounts, comparison hashes, plans and readings. A name alone uses automatic discovery on that Mac. Local API choices, exclusions and file paths stay local.
+Each Mac [chooses its own sources](#choose-sources) and can reply whenever its Rex server is reachable, even with no tabs open. It returns masked accounts, comparison hashes, plans and readings. Usage only contacts the Macs listed on the session host. **Load Usage on this Mac** means the named Mac needs the current plugin.
 
 Use **All hosts** to compare accounts and Tab to see what each Mac reported. Two Macs signed into different Codex accounts get separate rows. Two Macs reporting the same Claude login and organization share one row marked **Shared**. Its newest active weekly reading can come from one Mac and its Fable reading from another. Details identify the source of each reading.
 
@@ -64,23 +66,19 @@ usage.agy = "Pro"
 
 By default Usage looks for `codex`, `claude`, `agy`, `copilot`, `grok`, `cursor`, `devin`, `muse` and `mmx`. An empty `sources = {}` keeps those defaults.
 
-Set a source to `true` to include it or `false` to skip it. Set `auto = false` to run only the sources you enable. In this example the local Mac adds OpenCode Go and skips Claude Code. Mac Mini uses automatic discovery and Studio checks only Codex.
+Set a source to `true` to include it or `false` to skip it. For example, to add OpenCode Go and skip Claude Code on one Mac, put this in that Mac’s configuration.
 
 ```lua
 usage.sources = { go = true, claude = false }
-usage.peers = {
-  "Mac Mini",
-  { name = "Studio", sources = { auto = false, codex = true } },
-}
 ```
 
-Use `sources = { auto = false }` to read only the files in `snapshots`. A peer can set `sources`, `snapshots`, `claudeFile` and `agy` alongside its `name`. If a Mac shows **Invalid sources**, check the spelling of every source on that Mac, including disabled ones.
+Set `usage.sources = { auto = false, codex = true }` to check only Codex or `usage.sources = { auto = false }` to read only the files in `snapshots`. If a Mac shows **Invalid sources**, check the spelling of every source on that Mac, including disabled ones.
 
 ### Direct APIs
 
 With discovery on, selecting `cursor-api`, `devin-api`, `minimax` or `minimax-cn` replaces the corresponding automatic CLI check. Include the CLI name explicitly to run both, as in `{ ["cursor-api"] = true, cursor = true }`.
 
-Direct API queries require curl 8.3 or later. Enable a source only if the Rex server on that Mac already has a credential for the listed service and region. Usage sends it to that service, even if your agent uses a proxy. Keep credentials out of `init.lua` and peer settings. Usage does not import browser sessions or search for keys in other apps. A service can change or retire a private endpoint.
+Direct API queries require curl 8.3 or later. Enable a source only if the Rex server on that Mac already has a credential for the listed service and region. Usage sends it to that service, even if your agent uses a proxy. Keep credentials out of `init.lua`. Usage does not import browser sessions or search for keys in other apps. A service can change or retire a private endpoint.
 
 | Source | Plan or account | Environment on the Mac running the query |
 | --- | --- | --- |

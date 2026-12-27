@@ -120,8 +120,10 @@ local function drop_queued(run)
   end
 end
 
+local terminal = "com.superlogical.terminal"
+
 local function process(block_id)
-  return rex.block.call("com.superlogical.terminal", "process", { block_id = block_id })
+  return rex.block.call(terminal, "process", { block_id = block_id })
 end
 
 local function running(block_id)
@@ -139,22 +141,34 @@ end
 -- and `error` only while the result is unseen, which we can't tell, so those
 -- get our check. Confirm before closing (Settings > Interface) can change this.
 local function rex_asks(block_id)
-  local status = rex.block.call("com.superlogical.terminal", "program_status", { block_id = block_id })
+  local status = rex.block.call(terminal, "program_status", { block_id = block_id })
   for _, record in ipairs(status and status.records or {}) do
     if record.state == "working" or record.state == "blocked" then return true end
   end
   return false
 end
 
-local function warning(programs, target)
+local function warning(programs, target, services)
   local last = #programs
-  local sentence
+  local sentence = ""
   if last == 1 then
     sentence = programs[1] .. " is still running. Closing the " .. target .. " will end it."
-  else
+  elseif last > 1 then
     local names = last > 3 and programs[1] .. ", " .. programs[2] .. ", and " .. last - 2 .. " others"
       or table.concat(programs, ", ", 1, last - 1) .. (last > 2 and "," or "") .. " and " .. programs[last]
     sentence = names .. " are still running. Closing the " .. target .. " will end them."
+  end
+  local risk
+  for _, service in pairs(services) do
+    if risk and risk ~= service then
+      risk = "file transfers or forwarded connections"
+      break
+    end
+    risk = service
+  end
+  if risk then
+    if last > 0 then sentence = sentence .. "\n\n" end
+    sentence = sentence .. "Closing this " .. target .. " will close the session and may interrupt " .. risk .. "."
   end
   -- Capitalize the unknown-status phrase, not program names.
   return (sentence:gsub("^a program", "A program"))
@@ -164,42 +178,59 @@ local function setting(key)
   return (rex.exec({ "defaults", "read", "com.superlogical.rex", "Workspace." .. key }).stdout:gsub("%s+$", ""))
 end
 
--- The live detached blocks, such as agents' workers, that would be all the
--- session has left after `target` closes, or nil if tabs remain.
-local function left_behind(target, block_ids)
-  local detached, tabs_remain = {}, false
-  for _, block in ipairs(assert(rex.call("session.list_blocks", { session_id = target.session_id })).blocks) do
+local function blocks_in(session_id)
+  return assert(rex.call("session.list_blocks", { session_id = session_id })).blocks
+end
+
+-- A terminal UI (e.g. the file browser) doesn't imply a terminal process.
+local function scope(target, blocks, before)
+  local close = { panes = {}, terminals = {}, workers = {}, services = {} }
+  local detached, services, last = {}, {}, true
+  for _, block in ipairs(blocks) do
+    local id = block.block_id
+    local is_terminal = block.creator_name == terminal
+      or (not block.creator_name and (not block.flavor or block.flavor == terminal .. ".shell"))
     if not block.window_id then
-      detached[#detached + 1] = block.block_id
-    elseif block.window_id == target.window_id then
-      assert(block_ids[block.block_id], "a pane joined the tab while asking")
-    elseif block.block_id ~= target.block_id then
-      tabs_remain = true
+      if is_terminal then
+        detached[#detached + 1] = id
+      elseif block.flavor == "com.superlogical.fs.fs" then
+        services[id] = "file transfers"
+      elseif block.creator_name == "com.superlogical.tunnel" then
+        services[id] = "forwarded connections"
+      end
+    elseif id == target.block_id or block.window_id == target.window_id then
+      if before and not before.panes[id] then return end
+      close.panes[id] = true
+      if is_terminal then close.terminals[#close.terminals + 1] = id end
+    else
+      last = false
     end
   end
-  if tabs_remain then return nil end
-  local live = {}
+  if not next(close.panes) then return end
+  if not last then return close end
+  -- Only a service warning needs to know before the dialog whether a
+  -- worker will keep the session alive. Remote process calls can be slow.
+  if not before and not next(services) then
+    close.workers = detached
+    return close
+  end
   for _, block_id in ipairs(detached) do
     local info = process(block_id)
     -- An idle shell counts as live: jobs may run behind its prompt.
-    if not (info and info.last_exit) then live[#live + 1] = block_id end
-  end
-  return live
-end
-
--- The programs to ask about before closing `target`, or nil to let Rex ask,
--- which it does once for a whole tab.
-local function programs_in(target, block_ids)
-  local programs, ask_here = {}, false
-  for _, block_id in ipairs(block_ids) do
-    if not ask_here and rex_asks(block_id) then
-      -- Rex's own close would end these with the session.
-      ask_here = #(left_behind(target, block_ids) or {}) > 0
-      if not ask_here then return nil end
+    if not (info and info.last_exit) then
+      close.workers[#close.workers + 1] = block_id
+      if not before then return close end
     end
-    programs[#programs + 1] = running(block_id)
   end
-  return programs
+  -- Destroy the session while it still has a tab. The app loses undo if it destroys it first.
+  if #close.workers == 0 and setting("lastTabCloseBehavior") ~= "keepSession" then
+    for id in pairs(services) do
+      if before and not before.services[id] then return end
+    end
+    close.destroy = true
+    close.services = services
+  end
+  return close
 end
 
 -- A detached block can only be placed beside another, so its tab starts with a
@@ -217,15 +248,36 @@ end
 -- Close by ID from the action: only the requesting client can undo it, and it
 -- skips Rex's own confirmation, which the app's close can add for a program
 -- that reported `done` or `error`.
-local function confirm(kind, app_close, method, target, block_ids)
-  local programs = programs_in(target, block_ids)
-  if not programs then
+local function confirm(ctx, kind, app_close, method)
+  if not ctx.block_id then
     rex.client.queue(app_close)
     return
   end
-  if #programs > 0 then
+  local blocks = blocks_in(ctx.session_id)
+  local target = { session_id = ctx.session_id }
+  if kind == "Pane" then
+    target.block_id = ctx.block_id
+  else
+    for _, block in ipairs(blocks) do
+      if block.block_id == ctx.block_id then target.window_id = block.window_id end
+    end
+    if not target.window_id then return end
+  end
+  local close = scope(target, blocks)
+  if not close then return end
+  local programs = {}
+  for _, id in ipairs(close.terminals) do
+    -- Rex's own close can't restore workers or warn about services.
+    if #close.workers == 0 and not next(close.services) and rex_asks(id) then
+      local current = scope(target, blocks_in(ctx.session_id), close)
+      if current and #current.workers == 0 then rex.client.queue(app_close) end
+      return
+    end
+    programs[#programs + 1] = running(id)
+  end
+  if #programs > 0 or next(close.services) then
     local dialog = assert(rex.exec.start({
-      "osascript", "-l", "JavaScript", "-e", alert, kind, warning(programs, kind:lower()),
+      "osascript", "-l", "JavaScript", "-e", alert, kind, warning(programs, kind:lower(), close.services),
     }))
     pending = dialog
     -- Time out rather than close on a stale process snapshot, also when the
@@ -234,13 +286,11 @@ local function confirm(kind, app_close, method, target, block_ids)
     local result = dialog:wait(20)
     if pending ~= dialog or not (result and result.ok) or result.stdout:match("^%s*(.-)%s*$") ~= "close" then return end
   end
-  -- The app destroys an emptied session it shows, detached blocks included,
-  -- unless Closing last tab (Settings > Interface) keeps it. So live ones come
-  -- back into view before the close, and without any, destroying the session
-  -- while it has a tab keeps the undo that the app's destroy loses.
-  local live = left_behind(target, block_ids)
-  for _, block_id in ipairs(live or {}) do show_in_tab(target.session_id, block_id) end
-  if live and #live == 0 and setting("lastTabCloseBehavior") ~= "keepSession" then
+  close = scope(target, blocks_in(ctx.session_id), close)
+  if not close then return end
+  -- The app destroys a session with no tabs, including its detached workers.
+  for _, block_id in ipairs(close.workers) do show_in_tab(target.session_id, block_id) end
+  if close.destroy then
     method, target = "session.destroy", { session_id = target.session_id }
   end
   -- The app's Undo Close limit (Settings > Interface); unset is 60, Off is 0.
@@ -252,12 +302,7 @@ rex.action{
   name = "confirm_close",
   title = "Close Pane with Confirmation",
   run = drop_queued(function(ctx)
-    if not ctx.block_id then
-      rex.client.queue("client.close")
-      return
-    end
-    confirm("Pane", "client.close", "block.close",
-      { session_id = ctx.session_id, block_id = ctx.block_id }, { ctx.block_id })
+    confirm(ctx, "Pane", "client.close", "block.close")
   end),
 }
 
@@ -265,24 +310,6 @@ rex.action{
   name = "confirm_close_tab",
   title = "Close Tab with Confirmation",
   run = drop_queued(function(ctx)
-    if not ctx.block_id then
-      rex.client.queue("client.tab.close")
-      return
-    end
-    local blocks = assert(rex.call("session.list_blocks", { session_id = ctx.session_id })).blocks
-    local window_id
-    for _, block in ipairs(blocks) do
-      if block.block_id == ctx.block_id then window_id = block.window_id end
-    end
-    assert(window_id)
-    local block_ids = {}
-    for _, block in ipairs(blocks) do
-      if block.window_id == window_id then
-        block_ids[#block_ids + 1] = block.block_id
-        block_ids[block.block_id] = true
-      end
-    end
-    confirm("Tab", "client.tab.close", "session.close_window",
-      { session_id = ctx.session_id, window_id = window_id }, block_ids)
+    confirm(ctx, "Tab", "client.tab.close", "session.close_window")
   end),
 }

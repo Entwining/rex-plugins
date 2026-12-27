@@ -34,7 +34,9 @@ require("rex-plugins.confirm_close")
 
 To replace Rex’s [standard close shortcuts](https://www.superlogical.com/rex/docs/reference/mac-actions) (⌘W for a pane and ⌥⌘W for a tab), remove `ctrl+` from both bindings. Close buttons and menus keep their usual behavior.
 
-When you close the last tab with these actions, each live detached pane opens in its own tab. Undo Close (⇧⌘T) can restore the last pane within Rex’s undo time limit.
+When you close the last tab with these actions, each live detached terminal opens in its own tab. Undo Close (⇧⌘T) can restore the last pane within Rex’s undo time limit.
+
+If closing the session could interrupt a file transfer or forwarded connection, the close dialog warns you. Rex can’t tell the plugin whether a transfer has finished. Cancel to keep a copy running. Undo Close won’t restart an interrupted copy.
 
 Requires Rex 1.0.1-preview.1 or later.
 

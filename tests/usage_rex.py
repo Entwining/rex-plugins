@@ -95,10 +95,18 @@ class RexUsage(unittest.TestCase):
                 dict(pool="Claude and GPT Models",name="5h",remaining=100),
                 dict(pool="Claude and GPT Models",name="Week",remaining=100)])
 
-        self.start([account("alex",100,65),account("blair",15,44)])
-        self.wait_for(self.screen,lambda text: "Gemini · Week · 65% left" in text)
+        def hint(window,percent):
+            text = self.wait_for(self.screen,lambda text: percent+"% left" in text)
+            line = next(line for line in text.splitlines() if "% left" in line)
+            self.assertEqual(line.split()[:7],["Gemini","·",window,"·",percent+"%","left","Resets"])
+            return line.index("%"),line.index("Resets")
+
+        self.start([account("casey",100,100),account("alex",100,65),account("blair",15,44)])
+        columns = hint("5h","100")
         self.key("down")
-        self.wait_for(self.screen,lambda text: "Gemini · 5h · 15% left" in text)
+        self.assertEqual(hint("Week","65"),columns)
+        self.key("down")
+        self.assertEqual(hint("5h","15"),columns)
         self.key("right")
         detail = self.wait_for(self.screen,lambda text: "Back" in text)
         self.assertRegex(detail,r"Week +44%[^\n]*\n +─+\n +Claude \+ GPT")

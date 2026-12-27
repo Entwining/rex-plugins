@@ -1344,8 +1344,11 @@ local function newer(m, old)
   return m.observed>old.observed
 end
 
+local width, clip = rex.text.width, rex.text.truncate
+
 local function overview(rows)
   local lines, models, otherWindows = {}, false, false
+  local resetWidth, now = 0, os.time()
   for i,r in ipairs(rows) do
     if i>1 and rows[i-1].provider~=r.provider then table.insert(lines,false) end
     r.models=#r.groups>1 or (#r.groups==1 and r.groups[1].name~="")
@@ -1358,6 +1361,10 @@ local function overview(rows)
         local m=meters[j]
         if m then
           table.insert(r.meters,m)
+          if m.reset>now then
+            local label=#r.groups>1 and title.." · "..m.window or m.window
+            resetWidth=math.max(resetWidth,width(label))
+          end
           if m.stale then r.stale=true end
           oldest=math.min(oldest or m.observed,m.observed)
         end
@@ -1376,7 +1383,7 @@ local function overview(rows)
     end
     r.finish=#lines
   end
-  return lines, models, otherWindows
+  return lines, models, otherWindows, resetWidth
 end
 
 local function showAccount(row,first,space)
@@ -1451,7 +1458,7 @@ local function rebuild(self)
       labels[key]={count=1,first=r}
     end
   end
-  self.lines,self.models,self.otherWindows=overview(rows)
+  self.lines,self.models,self.otherWindows,self.resetWidth=overview(rows)
   self.rows, self.selected = rows, 1
   if previous then
     for i,r in ipairs(rows) do
@@ -1846,7 +1853,6 @@ local function age(t)
   return math.floor(s/86400).."d ago"
 end
 
-local width, clip = rex.text.width, rex.text.truncate
 local low = rex.tui.style{fg=3,bold=true}
 local empty = rex.tui.style{fg=1,bold=true}
 
@@ -1856,7 +1862,7 @@ local function percentage(m)
   return label,left<=5 and empty or left<=20 and low or nil
 end
 
-local function resetHint(row,space)
+local function resetHint(row,space,resetWidth)
   local limit
   local now=os.time()
   for _,m in ipairs(row.meters) do
@@ -1866,13 +1872,16 @@ local function resetHint(row,space)
   end
   if not limit then return end
   local label,when=limit.window,date(limit.reset)
-  local available=space-width(" resets "..when)
-  local room=available-width(label)-3
+  local tail=string.format(" · %4s left    Resets %s",percentage(limit),when)
+  if resetWidth+width(tail)>space then tail=" resets "..when end
+  local column=math.min(resetWidth,space-width(tail))
+  local room=column-width(label)-3
   if #row.groups>1 and room>0 then
     label=clip(groupName(limit.group),room,"…").." · "..label
+  else
+    label=clip(label,column,"…")
   end
-  local text=label.." · "..percentage(limit).." left    Resets "..when
-  if width(text)>space then text=clip(label,available,"…").." resets "..when end
+  local text=label..string.rep(" ",column-width(label))..tail
   local suffix=" · "..interval(limit.reset-now)
   return width(text..suffix)<=space and text..suffix or text
 end
@@ -2203,7 +2212,7 @@ function Usage:draw(s)
     if not row and dots then put(1,6,"Reading quotas"..dots,dim) end
     if row then
       if #row.groups==0 and row.warning==footer then footer=nil end
-      footer=footer or resetHint(row,w-2)
+      footer=footer or resetHint(row,w-2,self.resetWidth)
     end
     if #lines>space then position=self.selected.."/"..#self.rows end
   end

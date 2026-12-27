@@ -14,17 +14,21 @@ require("rex-plugins.agent_usage")
 
 ## Read a quota
 
-Use ↑ and ↓ to move between accounts. The highlight covers every model in the selected account. Click any of its rows or press → or Enter for details. Press ← or Esc to go back. Q closes the panel. Times use the session host’s time zone.
+Use ↑ and ↓ to move between accounts. Click any highlighted row or press → or Enter to see all the account’s limits. Press ← or Esc to go back. Q closes the panel.
 
 In the account and device lists, ↑ and ↓ wrap at the ends. In details they scroll. The scroll wheel, Page Up and Page Down always stop at the ends.
 
-Check both the account limit and any limit for the model you want. For example, Claude can have weekly quota left while Fable has reached its own weekly limit.
+Check both the account limit and any limit for the model you want. Claude can have weekly quota left while Fable has reached its own weekly limit.
+
+Antigravity groups models that share limits. In **Gemini**, Flash and Pro share a five-hour limit and a weekly limit. Each limit has its own reset time. **Claude + GPT** is a separate group.
 
 When accounts use other periods, such as a month, **Remaining** pairs each percentage with its period. A dash means a reading is missing or the window ended. A measured zero stays at 0%. **Usage restricted** means Codex has blocked ordinary usage, even if a window has quota left.
 
 The reset hint below the list picks the lowest percentage left among this account’s windows with a known future reset. A tie goes to the earlier reset. For example, **Gemini · Week · 65% left** refers to Gemini’s weekly quota, even if its five-hour quota resets sooner.
 
-**Updated** shows the age of the oldest reading on each list row. In details, it shows when the host read the quota. Consecutive windows in the same group share a timestamp only if the source and time match.
+**Updated** shows the age of the oldest reading on each list row. In details, it shows when the host read the quota. Consecutive windows in the same group share a timestamp only if the source and time match. All times use the session host’s time zone.
+
+When the panel is narrower than 83 columns, the list hides **Plan** and **Updated**. Open details to see them. Below 76 columns, details show times on a second line.
 
 **Resets / Expires** shows when a limit resets or a balance expires. Usage groups Codex banked resets by expiry. **Expiry unknown** means the total includes resets without details. **Next** marks the earliest expiry in an imported total.
 

@@ -24,6 +24,14 @@ A change to its close flow keeps all of these, and the app check covers each:
 
 Earlier designs traded one of these for another, such as closing through the app, which asked twice. Prefer the design that keeps them all with the least mechanism.
 
+## `agent_usage`
+
+Compare the account list, details and device picker in Rex at the same size with sample data. Check a narrow pane and a list long enough to scroll. Switch views and filters as results arrive. The table edges, header rule and common shortcuts should stay in place.
+
+Use Rex’s frame. Separate headers and groups with horizontal rules. Keep rows within a group together. Left-align text and right-align amounts and times, including their headers. Put filters or the session Mac at the top, instructions above choices, and notes above the shortcuts. Keep navigation on the left and actions on the right.
+
+Bold the active view and available keys. Dim labels and dates. Reserve red and yellow for low quotas. Use the row background for focus and checkboxes for inclusion. Check that ← and Esc return to the list without saving and that scrolling stops at either end even where arrow keys wrap.
+
 ## Commits
 
 Use Conventional Commits. There are no releases: what reaches `main` reaches users on their next pull or download, so push only checked changes.

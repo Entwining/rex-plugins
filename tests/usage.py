@@ -11,7 +11,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-PLUGIN = (ROOT / "usage.lua").read_text()
+PLUGIN = (ROOT / "agent_usage.lua").read_text()
 COLLECT = PLUGIN.split("local collect = [=[")[1].split("]=]")[0]
 PEER = PLUGIN.split("local peer = [=[")[1].split("]=]")[0]
 COLLECT = COLLECT.replace('pathlib.Path("/Applications")','home/"system/Applications"')
@@ -869,8 +869,11 @@ end
 local menu={}
 local action={name="usage",kind="lua"}
 local calls=0
-rex.args={refresh=true}
+local flavor={flavor="org.entwining.usage"}
+rex.args={refresh=true,id="studio",origin="laptop"}
 rex.call=function(method,args)
+  if method=="server.status" then return {host_id="studio"} end
+  if method=="block_creator.list" then return {creators={{flavors={flavor}}}} end
   if method=="client.keymap" then return menu end
   assert(method=="client.action" and args.action=="usage" and not args.session_id)
   assert(args.args.read_quotas.refresh)
@@ -883,12 +886,20 @@ assert(read().rows[1].warning=="Load Usage on this Mac")
 action.args={properties={read_quotas={type="boolean"}}}
 assert(read().rows[1].warning=="Load Usage on this Mac")
 action.args.properties.read_quotas.type="object"
+flavor.flavor="unrelated"
+assert(read().rows[1].warning=="Load Usage on this Mac")
+flavor.flavor="org.entwining.usage"
+rex.args.id="changed"
+assert(read().rows[1].warning=="Check device identity")
+rex.args.id,rex.args.origin="studio","studio"
+assert(read().rows[1].warning=="Check device identity")
+rex.args.origin="laptop"
 assert(read().rows[1].provider=="Claude" and calls==1)
 ''')
 
     @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex config checks run separately")
     def test_remote_session(self):
-        shutil.copyfile(ROOT/"usage.lua",self.home/"usage.lua")
+        shutil.copyfile(ROOT/"agent_usage.lua",self.home/"usage.lua")
         self.check_config(self.home,'''
 local run,request
 rex.action=function(action) run=action.run end
@@ -922,14 +933,17 @@ rex.exec=setmetatable({login_path=function() return "/bin" end},{__call=function
 end})
 local result=run({},{read_quotas={refresh=true,sources={auto=true,go=true},snapshots={"~/other.json"}}})
 assert(reads==1 and result.rows[1].provider=="Codex")
+usage.share=false
+assert(run({},{read_quotas={share=true}}).rows[1].warning=="Sharing off" and reads==1)
 ''')
 
     @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex config checks run separately")
     def test_host_settings(self):
         for module in ("usage.lua","panel.lua"):
-            shutil.copyfile(ROOT/"usage.lua",self.home/module)
+            shutil.copyfile(ROOT/"agent_usage.lua",self.home/module)
         self.check_config(self.home,'''
 local run,options
+rex.call=function(method) assert(method=="server.status") return {host_id="laptop"} end
 rex.action=function(action) run=action.run end
 rex.session={
   view=function() return {windows={{window_id="w",layers={}}},active_window_id="w",revision=1} end,
@@ -952,6 +966,7 @@ invalid("peers",{"ssh://Studio"})
 invalid("peers",{"Mac Mini",false})
 invalid("peers",{{name="Studio",sources={auto=false}}})
 invalid("peers",{[2]="Studio"})
+invalid("share","false")
 invalid("sources",{"codex"})
 invalid("aliases",{Claude=true})
 invalid("sources",{go="private"})
@@ -995,7 +1010,7 @@ assert(starts==3 and commands.Studio and commands["Mac Mini"])
 local a=rex.json.decode(commands["local"][4])
 assert(a.agy=="Ultra" and a.sources.go and a.sources.codex==false and a.snapshots[1]=="~/local.json")
 local mini=commands["Mac Mini"]
-assert(mini[1]=="rex" and mini[#mini]=="refresh=false")
+assert(mini[1]=="rex" and rex.json.decode(mini[#mini]).refresh==false)
 local work,personal=panel.rows[1],panel.rows[2]
 assert(#panel.rows==2 and work.host=="Shared" and personal.host=="Mac Mini")
 assert(work.meters[1].left==30 and work.meters[2].left==60)
@@ -1013,7 +1028,7 @@ assert(#panel.rows==1 and panel.rows[1].meters[1].left==10)
 panel.nextRead=0
 panel:key{key="r"}
 assert(starts==6 and #panel.rows==1)
-assert(commands.Studio[#commands.Studio]=="refresh=true")
+assert(rex.json.decode(commands.Studio[#commands.Studio]).refresh==true)
 panel:key{key="tab"}
 panel:key{key="r"}
 assert(position("All hosts")==hosts and position("Q")==quit)
@@ -1023,7 +1038,9 @@ for _,name in ipairs({"Premium","Standard","Flash"}) do
 end
 panel.hosts[1].rows={
   {provider="agy",note="CLI",user="id",meters=meters},
-  {provider="Cursor",note="Magpie",meters={{group="",window="Month",left=50,observed=1,reset=0}}}
+  {provider="Cursor",note="Magpie",observed=now,
+    meters={{group="",window="Month",left=50,observed=now,reset=0}},
+    extras={{label="Included",value="$12",expires=now+86400}}}
 }
 for i=1,3 do panel:key{key="tab"} end
 position("Remaining",12)
@@ -1036,8 +1053,13 @@ local _,percent=position("50%",12)
 assert(month==percent)
 panel:key{key="right"}
 local _,title=position("Cursor")
-local _,source=position("Local · Studio · Magpie")
+local _,source=position("Session · Studio · Magpie")
 assert(title==source)
+local expiry,updated=os.date("%m-%d %H:%M",now+86400),os.date("%m-%d %H:%M",now)
+local x,y=position(expiry)
+local updatedX,updatedY=position(updated)
+assert(x+#expiry==position("Resets / Expires")+#"Resets / Expires")
+assert(updatedX+#updated==position("Updated")+#"Updated" and updatedY==y)
 panel:key{key="left"}
 panel:key{key="down"}
 assert(panel.selected==1)
@@ -1111,9 +1133,9 @@ position("Sonnet",13)
         self.install("claude",fixture("claude",OTHER))
         other,work,_ = self.collect()
         replies = {"Local":[codex], "Mini":[claude], "Studio":[other,work], "Air":[agy]}
-        shutil.copyfile(ROOT/"usage.lua",self.home/"usage.lua")
+        shutil.copyfile(ROOT/"agent_usage.lua",self.home/"usage.lua")
         self.check_config(self.home,"local rows=rex.json.decode([==["+json.dumps(replies)+"]==])\n"+'''
-local panel={on={},options={settings={peers={"Mini","Studio","Air"}}},every=function() end}
+local panel={on={},options={settings={device="Local",peers={"Mini","Studio","Air"}}},every=function() end}
 rex.block_type=function() return panel end
 rex.tui={style=function() return function(text) return text end end}
 rex.after=function(_,fn) fn() end
@@ -1168,15 +1190,172 @@ panel:key{key="r"}
 bottom()
 ''')
 
+    @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex config checks run separately")
+    def test_device_selection(self):
+        shutil.copyfile(ROOT/"agent_usage.lua",self.home/"agent_usage.lua")
+        directory = PLUGIN.split("local directory = [=[")[1].split("]=]")[0]
+        self.check_config(self.home,"local function directory()\n"+directory+'''
+end
+local panel={on={},options={id="home",socket="unix:///test",settings={}},
+  every=function() end,redraw=function() end}
+rex.block_type=function() return panel end
+local bold={}
+rex.tui={style=function(style) return function(text)
+  if style.bold then bold[text]=true end
+  return text
+end end}
+rex.after=function(_,fn) fn() end
+local routes={hash="1",hosts={
+  {id="a",label="Desk"}, {id="b",label="Alias"}, {id="c",label="Mini",host_id="mini"},
+  {id="d",label="Other"}, {id="e",label="Self",host_id="home"},
+  {id="f",label="Pair",endpoints={"pair://elsewhere"}}, {label="No ID"},
+}}
+local stored
+rex.fs={home_dir=function() return "/home" end,mkdir=function() return true end,
+  exists=function() return stored~=nil end,read=function() return stored end,
+  write=function(_,value) stored=value return true end}
+rex.call=function(method)
+  if method=="server.status" then return {host_id="home"} end
+  assert(method=="hosts.list")
+  return routes
+end
+local function response(data) return {ok=true,stdout=rex.json.encode(data)} end
+local ids={Desk="desk",Alias="desk",Mini="mini"}
+local reads,checks={},{}
+rex.exec=setmetatable({login_path=function() return "" end,start=function(cmd)
+  local name=cmd[1]=="python3" and "home" or cmd[4]
+  assert(name~="Other","Contacted an unrelated Mac")
+  local data
+  if name~="home" and cmd[#cmd-1]~="--args" then
+    checks[name]=(checks[name] or 0)+1
+    data={id=ids[name]}
+  else
+    local id=name=="home" and "home" or rex.json.decode(cmd[#cmd]).id
+    assert(id and (id=="home" or ids[name]==id))
+    reads[id]=(reads[id] or 0)+1
+    local m={group="",window="Week",left=reads[id],observed=reads[id],reset=0}
+    data={rows={{provider="agy",localId="same",meters={m}}}}
+  end
+  return {running=function() return false end,wait=function() return response(data) end}
+end},{__call=function(_,cmd)
+  if cmd[1]=="/usr/sbin/scutil" then return {ok=true,stdout="My’s Laptop"} end
+  assert(cmd[4]==panel.options.socket)
+  rex.args=rex.json.decode(cmd[#cmd])
+  return response(directory())
+end})
+require("agent_usage")
+local function keys(...)
+  for _,key in ipairs({...}) do panel:key{key=key} end
+end
+local function click(label)
+  local point
+  panel:draw{width=84,height=19,print=function(_,x,y,text)
+    if text==label then point={x=x,y=y,kind="press",button="left"} end
+  end}
+  panel.on.mouse(panel,assert(point))
+end
+local function footer(width)
+  local x={}
+  panel:draw{width=width,height=19,print=function(_,col,row,text)
+    if row==18 then x[text]=col end
+  end}
+  return x
+end
+panel:create()
+assert(#panel.hosts==1 and panel.hosts[1].name=="Laptop" and reads.home==1)
+click("Devices")
+local before=footer(84)
+assert(bold.D and bold.Space and bold.A and bold.Enter and bold.Esc)
+click("Select all")
+local after=footer(82)
+assert(panel.devices[4].checked and after.Space==before.Space and after.A==before.A)
+assert(after.Esc==before.Esc-2 and after.Enter==before.Enter-2)
+click("Clear all")
+assert(not panel.devices[4].checked)
+panel.on.mouse(panel,{kind="wheel",dy=-1})
+assert(panel.picker.index==1)
+keys("up","pagedown")
+assert(panel.picker.index==4)
+keys("pageup")
+assert(panel.picker.index==1)
+click("Desk")
+assert(panel.devices[1].checked)
+click("Cancel")
+assert(not panel.picker and not stored and not next(checks))
+keys("d","space")
+routes.hash="2"
+keys("enter")
+assert(not stored and not next(checks))
+keys("esc","d","a","up","space","enter")
+assert(#panel.hosts==3 and reads.desk==1 and reads.mini==1 and reads.home==1)
+assert(#panel.rows==3 and checks.Desk==1 and checks.Mini==1)
+keys("tab","tab","tab","right")
+assert(panel.rows[panel.selected].host=="Mini")
+panel.nextRead=0
+keys("r")
+assert(panel.detail and panel.rows[panel.selected].host=="Mini")
+assert(reads.home==2 and reads.desk==2 and reads.mini==2 and checks.Mini==1)
+routes.hosts[1].label="Renamed"
+ids.Renamed="desk"
+panel:create()
+assert(panel.hosts[2].name=="Renamed" and reads.desk==2 and reads.home==2)
+routes.hosts[1].id="replacement"
+routes.hosts[2].host_id="replacement"
+panel:create()
+assert(#panel.rows==2 and panel.rows[2].host=="Mini" and reads.mini==2)
+ids.Renamed="home"
+keys("d","space","enter")
+assert(panel.picker and reads.home==2 and reads.desk==2)
+ids.Renamed=nil
+keys("enter")
+assert(panel.picker and reads.desk==2)
+keys("esc","d","down","down","space","enter")
+assert(#panel.hosts==1)
+panel:create()
+assert(#panel.rows==1 and reads.home==2)
+
+-- Another session saves a selection while this picker is open.
+keys("d","down","down","space")
+stored=rex.json.encode({revision=7,c="mini"})
+keys("enter")
+assert(panel.picker and rex.json.decode(stored).revision==7)
+keys("esc","d")
+assert(panel.devices[3].checked)
+keys("left")
+assert(not panel.picker and #panel.hosts==1 and #panel.rows==1)
+panel:create()
+assert(#panel.hosts==2 and #panel.rows==2 and reads.mini==3)
+
+-- Cancel a queued save while the panel is checking quotas.
+local pending
+rex.after=function(_,fn) pending=fn end
+panel.nextRead=0
+keys("r","d","down","down","space","enter")
+assert(panel.picker.busy)
+keys("esc")
+pending()
+assert(not panel.picker and #panel.rows==2 and rex.json.decode(stored).revision==7)
+''')
+
     @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex layout checks run separately")
     def test_layouts(self):
-        for subdir,module in (("rex-plugins","rex-plugins.usage"),("","usage")):
+        clone = self.home/"clone"
+        shutil.copytree(ROOT,clone/"rex-plugins",symlinks=True,
+                        ignore=shutil.ignore_patterns(".git",".claude",".codex",".pi"))
+        result = self.check_config(clone,'''require("rex-plugins.confirm_close")
+require("rex-plugins.quote_selection")
+require("rex-plugins.agent_usage")
+''')
+        self.assertEqual([a["name"] for a in result["actions"]],
+                         ["confirm_close","confirm_close_tab","quote_selection","usage"])
+        self.assertFalse(result["bindings"])
+        for first,second in (("usage","agent_usage"),("agent_usage","usage")):
+            result = self.check_config(clone,f'assert(require("rex-plugins.{first}")==require("rex-plugins.{second}"))')
+            self.assertEqual([a["name"] for a in result["actions"]],["usage"])
+        for module in ("agent_usage","usage"):
             layout = self.home/module
-            if subdir:
-                shutil.copytree(ROOT,layout/subdir,ignore=shutil.ignore_patterns(".git",".claude",".codex",".pi"))
-            else:
-                layout.mkdir()
-                shutil.copyfile(ROOT/"usage.lua",layout/"usage.lua")
+            layout.mkdir()
+            shutil.copyfile(ROOT/"agent_usage.lua",layout/(module+".lua"))
             result = self.check_config(layout,f'require("{module}")\n')
             self.assertEqual([a["name"] for a in result["actions"]],["usage"])
             self.assertFalse(result["bindings"])

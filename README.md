@@ -51,17 +51,21 @@ Fullscreen Pi also needs [`quote-selection.ts` from Pi Extensions](https://githu
 
 Requires Rex 1.0.1-preview.1 or later and Rex Server 1.0.2-preview.1 or later on remote hosts.
 
-### `usage`
+<a id="usage"></a>
+
+### `agent_usage`
 
 Choose **Show Agent Usage** to see how much quota you have left and when it resets. Usage checks [supported clients](docs/usage.md#automatic-discovery) such as Codex, Claude Code, Antigravity and GitHub Copilot with your existing logins. You can also [query providers directly](docs/usage.md#direct-apis) or [read saved quotas](docs/usage.md#saved-readings).
 
 ```lua
-local usage = require("rex-plugins.usage")
+require("rex-plugins.agent_usage")
 -- rex.bind("ctrl+cmd+u", "usage")
 ```
 
 Press → or Enter for details, ← or Esc to go back, R to refresh all accounts and Q to close. Running the action again returns to the same panel in that tab.
 
-To [compare accounts across Macs](docs/usage.md#other-macs-and-account-names), load Usage on each Mac. On the Mac hosting your tab, list the others by name from `rex hosts`, as in `usage.peers = { "Mac Mini", "Studio" }`. Each Mac uses its own logins and settings, even with no tabs open.
+To [compare accounts across Macs](docs/usage.md#compare-macs), load the plugin on each Mac. Press **D** in the account list to choose other Rex hosts. Each Mac uses its own logins, even with no tabs open.
+
+When [upgrading from `usage.lua`](docs/usage.md#upgrade-from-usagelua), clones can keep their import. For single-file updates, download `agent_usage.lua`.
 
 Requires [Rex Server 1.1.0-preview.2](https://www.superlogical.com/rex/changelog) or later wherever you load Usage and Python 3.9+ on each Mac.

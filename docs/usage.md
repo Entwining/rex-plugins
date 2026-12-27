@@ -1,22 +1,34 @@
-# Usage
+# Agent Usage
 
-After [loading the plugin](../README.md#usage), press ⇧⌘P in a Rex tab and choose **Show Agent Usage**. Start with your existing CLI logins. Opening the panel can contact those providers.
+After [loading the plugin](../README.md#agent_usage), press ⇧⌘P in a Rex tab and choose **Show Agent Usage**. Start with your existing CLI logins. Opening the panel can contact those providers.
 
-The panel runs on the Mac hosting the session. For example, if you use Rex on a laptop and open Usage in a Mac Mini session, load the plugin on both Macs. The panel uses the Mini’s logins, settings and peer list. To see the laptop’s accounts too, add it to the [Mini’s peers](#other-macs-and-account-names).
+The Mac hosting the session runs the panel. If you open a Mac mini tab on a laptop, you see the mini’s accounts. Load the plugin on both Macs and [select the laptop](#compare-macs) to include its accounts too.
+
+You can use the same `init.lua` on each Mac. For example, to load all three plugins from a clone, use these lines.
+
+```lua
+require("rex-plugins.confirm_close")
+require("rex-plugins.quote_selection")
+require("rex-plugins.agent_usage")
+```
 
 ## Read a quota
 
-Use ↑ and ↓ to select an account. ↑ from the first account wraps to the last. Click a row or press → or Enter for its limits, reset times and balances. Scroll or use Page Up and Page Down to move through long lists and details. Esc returns to the list or closes it. Times use the panel Mac’s time zone.
+Use ↑ and ↓ to move between accounts. Click a row or press → or Enter for its limits, reset times and balances. Press ← or Esc to go back. Q closes the panel. Times use the session Mac’s time zone.
+
+In the account and device lists, ↑ and ↓ wrap at the ends. In details they scroll. The scroll wheel, Page Up and Page Down always stop at the ends.
 
 Check both the account limit and any limit for the model you want. For example, Claude can have weekly quota left while Fable has reached its own weekly limit.
 
-When accounts use other periods, such as a month, **Remaining** pairs each percentage with its period. A dash means the reading is missing or the window ended. A measured zero stays at 0%. **Updated** shows the age of the oldest reading on that line.
+When accounts use other periods, such as a month, **Remaining** pairs each percentage with its period. A dash means a reading is missing or the window ended. A measured zero stays at 0%. **Updated** shows the age of the oldest reading on a list line and the observation time in details.
 
-The footer shows when the lowest remaining percentage resets, among windows with a known reset time. **Usage restricted** means Codex has blocked ordinary usage, even if a window has quota left. Codex groups banked resets by expiry. **Expiry unknown** means the total includes resets without details. **Next expiry** applies to the earliest reset in an imported total.
+The footer shows when the window with the lowest percentage left resets. It skips windows without a reset time. **Usage restricted** means Codex has blocked ordinary usage, even if a window has quota left.
+
+In details, **Resets / Expires** shows when a limit resets or a balance expires. Usage groups Codex banked resets by expiry. **Expiry unknown** means the total includes resets without details. **Next** marks the earliest expiry in an imported total.
 
 ## Refresh
 
-If you just switched accounts, press **R**. **Refresh all** checks every configured Mac, even in a filtered list or an account’s details. After a check finishes, the open panel waits ten seconds before accepting another refresh.
+If you just switched accounts, press **R**. **Refresh all** checks every selected Mac, even in a filtered list or an account’s details. After a check finishes, the open panel waits ten seconds before accepting another refresh.
 
 Usage remembers the last session’s results in memory. Reopen in that session within 30 seconds to see the same accounts without another login check. From 30 seconds to five minutes, Usage shows **Previous reading** while it checks again. It retries offline Macs on the next open.
 
@@ -36,25 +48,35 @@ Usage looks for installed commands and checks supported app bundles. **Desktop �
 - Muse Code reports allowances through `muse usage --json`. MiniMax reports plan windows through `mmx quota show --output json`. A cash balance alone does not tell you how much of a MiniMax plan remains.
 - Legacy Cursor and Devin CLIs can report a login without a quota. For those accounts, [choose a direct API](#direct-apis) or use a saved reading.
 
-## Other Macs and account names
+## Compare Macs
 
-Add optional settings after `local usage = require("rex-plugins.usage")` in `init.lua`, then run `rex config reload`. Use `require("usage")` for a single-file install.
+Press **D** in the account list. **Session on** names the Mac that remembers your selection across tabs. It always checks its own accounts. The picker lists its other [Rex hosts](https://www.superlogical.com/rex/docs/reference/api#hostslist) with a label and a stable entry ID. It skips `pair://` routes and hosts known only to another Rex home.
 
-Load Usage on each Mac. On the Mac hosting your tab, list each trusted peer once, using its exact name from `rex hosts`. If you sync `init.lua`, leave the current Mac out of its own list.
+Use ↑ and ↓ to move. Press **Space** or click a row to check or uncheck it. **A** selects or clears all Macs in the list. **Enter** saves. **Esc** or ← cancels. Only check Macs you trust.
 
-```lua
-usage.peers = { "Mac Mini", "Studio" }
-```
+New hosts start unchecked. Usage verifies each newly selected Mac before saving. If one is offline, uncheck it or try again later. To stop checking a Mac, uncheck it and save. Other open panels pick up the change on refresh or reopen.
 
-Each Mac [chooses its own sources](#choose-sources) and can reply whenever its Rex server is reachable, even with no tabs open. It returns masked accounts, comparison hashes, plans and readings. Usage only contacts the Macs listed on the session host. **Load Usage on this Mac** means the named Mac needs the current plugin.
+Usage remembers a renamed entry if its Rex ID stays the same. Two names for one server count once. **Check device identity** means Usage could not match the server to the selected Mac. Verify the destination in Rex before clearing and reselecting it. **Load Usage on this Mac** means the destination needs a compatible plugin.
+
+Each Mac [chooses its own sources](#choose-sources) and can reply even with no tabs open. A request returns that Mac’s masked accounts, comparison hashes, plans and readings. It never asks a third Mac for data. Set `usage.share = false` on a Mac to turn off replies with quota data from its Usage action.
 
 Use **All hosts** to compare accounts and Tab to see what each Mac reported. Two Macs signed into different Codex accounts get separate rows. Two Macs reporting the same Claude login and organization share one row marked **Shared**. Its newest active weekly reading can come from one Mac and its Fable reading from another. Details identify the source of each reading.
 
 Usage combines readings across Macs only when the provider, email and account or organization ID match. Different organizations stay separate even with the same email. Antigravity and saved files stay separate on each Mac.
 
+## Upgrade from `usage.lua`
+
+Clones keep `require("rex-plugins.usage")` through a symlink. For a single-file install, download `agent_usage.lua` and use `require("agent_usage")`, or save the new file as `usage.lua` to keep your old import. Existing shortcuts still call `usage`.
+
+An explicit `usage.peers` still checks the named hosts and replaces the device picker. To switch to the picker, remove that setting, run `rex config reload` and reopen the panel. The first time you save a selection, Usage stores the Rex entry and server IDs under `~/Library/Application Support/rex/` on the session host.
+
+## Optional settings
+
+Replace the import with `local usage = require("rex-plugins.agent_usage")` or `local usage = require("agent_usage")` for a single file. Add settings below it, then run `rex config reload`.
+
 To name an account, copy the agent name and masked email from details. An alias applies to every matching row across all Macs, even when two accounts have the same masked email. Labels never determine whether accounts share a quota.
 
-`device` labels the local Mac. If Antigravity omits the plan, `agy` supplies a label for that Mac. Check it after switching logins.
+`device` overrides the computer name shown when this Mac hosts the tab. If Antigravity omits the plan, `agy` supplies a label for that Mac. Check it after switching logins.
 
 ```lua
 usage.device = "Laptop"

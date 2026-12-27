@@ -11,7 +11,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-PLUGIN = (ROOT / "usage.lua").read_text()
+PLUGIN = (ROOT / "agent_usage.lua").read_text()
 COLLECT = PLUGIN.split("local collect = [=[")[1].split("]=]")[0]
 PEER = PLUGIN.split("local peer = [=[")[1].split("]=]")[0]
 COLLECT = COLLECT.replace('pathlib.Path("/Applications")','home/"system/Applications"')
@@ -152,8 +152,6 @@ elif name=="copilot":
                 reply["error"] = {"code":s["error"],"message":"private-error"}
             else:
                 reply["result"] = s["login"]
-        elif method=="auth.getStatus":
-            reply["result"] = s["login"]
         else:
             assert method=="account.getQuota"
             (home/"pid").write_text(str(os.getpid()))
@@ -166,17 +164,8 @@ elif name in ("muse","grok","agent-host"):
         assert os.environ["GROK_DISABLE_AUTOUPDATER"]=="1"
     if args==["--help"]:
         emit(s["help"])
-    if args==["agent","--help"]:
-        emit("Commands:\n  stdio    Run over stdio\nOptions:\n  --no-leader")
-    if args==["agent","--no-leader","stdio"]:
-        for line in sys.stdin:
-            req = json.loads(line)
-            assert req["method"] in ("initialize","_x.ai/billing")
-            result = {} if req["method"]=="initialize" else quota()
-            print(json.dumps({"id":req["id"],"result":result}),flush=True)
-    else:
-        assert args==["usage","--json"]
-        emit(quota())
+    assert args==["usage","--json"]
+    emit(quota())
 elif name in ("cursor-agent","devin"):
     assert args==(["auth","status"] if name=="devin" else ["status","--format","json"])
     emit(s["login"],s.get("exit",0))
@@ -210,6 +199,17 @@ def fixture(name, email=EMAIL, used=19):
                         "primary":dict(usedPercent=used,windowDurationMins=300,resetsAt=2200000000)}))
     return dict(usage=dict(usage={"rolling":dict(percent=used,resetsAt=RESET)}))
 
+INVENTORY = '''
+local function selected(names)
+  local devices={}
+  for i,name in ipairs(names) do devices[i]={name=name,id="host-"..i} end
+  rex.exec=setmetatable({login_path=function() return "" end},{__call=function(_,cmd)
+    assert(cmd[1]=="/usr/bin/env")
+    return {ok=true,stdout=rex.json.encode({devices=devices})}
+  end})
+end
+'''
+
 class Usage(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -234,7 +234,7 @@ class Usage(unittest.TestCase):
     def collect(self, **config):
         raw = subprocess.check_output([sys.executable,"-I","-c",ISOLATE+COLLECT,json.dumps(config)],
                                       env=self.env, cwd=self.home, timeout=16, text=True)
-        cached = "".join(p.read_text() for p in (self.home/".cache/rex-usage").glob("*.json"))
+        cached = "".join(p.read_text() for p in (self.home/".cache/rex-agent-usage").glob("*.json"))
         for secret in (EMAIL, OTHER, "private-", "secret-key", "raw-label", "personal-file"):
             self.assertNotIn(secret,raw+cached)
         return json.loads(raw)["rows"]
@@ -263,10 +263,7 @@ class Usage(unittest.TestCase):
                 vibe_budget=dict(initial_budget=30,usage_percentage=45,reset_at=2200000000),
                 api_budget=dict(initial_budget=20,usage_percentage=15)),[("Month",55)]),
             ("ollama","OLLAMA","ollama.com/api/balance",dict(included=dict(balance_usd=36.25,allowance_usd=50,
-                period=dict(until=2200000000)),purchased=dict(balance_usd=0)),[("Month",72.5)]),
-            ("ollama","OLLAMA","ollama.com/api/balance",dict(included=dict(
-                session=dict(remaining_percent=19,resets_at=2200000000),weekly=dict(remaining_percent=2))),
-                [("Session",19),("Week",2)])]:
+                period=dict(until=2200000000)),purchased=dict(balance_usd=0)),[("Month",72.5)])]:
             with self.subTest(source=name,expected=expected):
                 variable = key+"_API_KEY"
                 self.env[variable] = "secret-key-"+str(len(self.calls("curl")))
@@ -275,12 +272,12 @@ class Usage(unittest.TestCase):
                 self.assertFalse(a["localId"] or a["key"])
                 self.assertEqual([(m["window"],m["left"]) for m in a["meters"]],expected)
                 self.assertEqual(a["meters"][0]["reset"],2200000000)
-                if "purchased" in data:
+                if name=="ollama":
                     self.assertEqual([e["value"] for e in a["extras"]],["$36.25","$0.00"])
         self.install("mmx",dict(usage=mini))
         a, = self.collect()
         self.assertEqual([m["left"] for m in a["meters"]],[46,0])
-        self.assertEqual(len(self.calls("curl")),9)
+        self.assertEqual(len(self.calls("curl")),8)
 
     def test_dashboard_apis(self):
         self.env["CURSOR_ACCESS_TOKEN"] = "secret-key"
@@ -317,7 +314,7 @@ class Usage(unittest.TestCase):
             self.assertFalse(self.collect(sources={"go":True})[0]["meters"])
             self.install("curl",fixture("curl"))
             self.assertFalse(self.collect(sources={"go":True},refresh=True)[0]["meters"])
-            cache, = (self.home/".cache/rex-usage").glob("go-*.json")
+            cache, = (self.home/".cache/rex-agent-usage").glob("go-*.json")
             saved = json.loads(cache.read_text())
             saved["until"] -= 61
             cache.write_text(json.dumps(saved))
@@ -499,7 +496,7 @@ class Usage(unittest.TestCase):
                     del self.env["OPENCODE_GO_API_KEY"]
                     self.assertEqual(read()["warning"],"Not configured")
                 self.env["OPENCODE_GO_API_KEY"] = "secret-key-2"
-                for path in (self.home/".cache/rex-usage").glob(source+"-*.json"):
+                for path in (self.home/".cache/rex-agent-usage").glob(source+"-*.json"):
                     data = json.loads(path.read_text())
                     data["until"] = 0
                     data["data"]["observed"] = SEEN
@@ -570,8 +567,7 @@ class Usage(unittest.TestCase):
             dict(id="premium_interactions",windowDuration="PT5H",percentRemaining=0,unlimited=False),
             dict(id="premium_interactions",windowDuration="P1W",percentRemaining=15.5,resetsAt=RESET),
             dict(id="chat",windowDuration="P1M",percentRemaining=None,unlimited=True),
-            dict(id="unknown",percentRemaining=None),dict(id="invalid",percentRemaining=True)],
-            quotaSnapshots=dict(chat=dict(remainingPercentage=90,entitlementRequests=50))))
+            dict(id="unknown",percentRemaining=None),dict(id="invalid",percentRemaining=True)]))
         self.install("copilot",state)
         a, = self.collect()
         self.assertEqual([(m["window"],m["left"]) for m in a["meters"]],[("5h",0),("Week",15.5)])
@@ -591,19 +587,8 @@ class Usage(unittest.TestCase):
             self.install("copilot",dict(login=login))
             self.assertFalse(self.collect()[0]["meters"])
         self.assertEqual(len(self.calls("account.getQuota")),3)
-
-    def test_copilot_legacy(self):
-        state = dict(error=-32601,login=dict(isAuthenticated=True,host="github.com",authType="user",
-                     login="private-legacy"),usage=dict(quotaSnapshots=dict(
-                         premium_interactions=dict(entitlementRequests=15,remainingPercentage=20,resetDate=RESET),
-                         chat=dict(isUnlimitedEntitlement=True),none=dict(entitlementRequests=0,remainingPercentage=0))))
-        self.install("copilot",state)
-        a, = self.collect()
-        self.assertEqual([(m["window"],m["left"]) for m in a["meters"]],[("Month",20)])
-        self.assertEqual(a["extras"][0]["value"],"Unlimited")
-        self.install("copilot",dict(state,error=-32000))
+        self.install("copilot",dict(error=-32000))
         self.assertEqual(self.collect()[0]["warning"],"Unavailable")
-        self.assertEqual(self.calls("auth.getStatus"),[[{}],[{}]])
 
     def test_copilot_timeout(self):
         self.install("copilot",dict(login=dict(authInfo=dict(type="user",host="github.com",login="private-1")),
@@ -669,20 +654,8 @@ class Usage(unittest.TestCase):
             self.install("grok",dict(state,usage=dict(state["usage"],**change)))
             self.assertFalse(self.collect()[0]["meters"])
 
-    def test_grok_acp(self):
-        state = dict(help="Commands:\n  agent  Run Grok without the interactive UI\n  usage  Session usage",
-                     usage=dict(subscription_tier="SuperGrok",config=dict(creditUsagePercent=80,
-                     currentPeriod=dict(type="USAGE_PERIOD_TYPE_WEEKLY",end=RESET),
-                     used=dict(val=2),monthlyLimit=dict(val=10),prepaidBalance=dict(val=123))))
-        self.install("grok",state)
-        a, = self.collect()
-        self.assertEqual([(m["window"],m["left"]) for m in a["meters"]],[("Week",20)])
-        self.assertEqual(a["extras"][0]["value"],"$1.23")
-        self.assertNotIn(["usage","--json"],self.calls("grok"))
-        self.install("grok",dict(state,usage=dict(config=dict(prepaidBalance=dict(val=0)))))
-        b, = self.collect()
-        self.assertFalse(b["meters"])
-        self.assertEqual(b["extras"][0]["value"],"$0.00")
+        self.install("grok",dict(help="Commands:\n  usage  Session usage"))
+        self.assertEqual(self.collect()[0]["warning"],"Unsupported CLI")
 
     def test_status(self):
         self.install("cursor-agent",dict(login=dict(status="authenticated",isAuthenticated=True,
@@ -737,7 +710,7 @@ class Usage(unittest.TestCase):
     def test_failed_identity_recheck_discards_unverified_reading(self):
         self.install("codex",fixture("codex"))
         known, = self.collect()
-        cache, = (self.home/".cache/rex-usage").glob("codex-*.json")
+        cache, = (self.home/".cache/rex-agent-usage").glob("codex-*.json")
         cache.write_text(json.dumps(dict(json.loads(cache.read_text()),until=0)))
         self.install("codex",dict(fixture("codex",used=95),switch={}))
         stale, = self.collect()
@@ -867,37 +840,49 @@ class Usage(unittest.TestCase):
         self.check_config(self.home,"local function read()\n"+PEER+'''
 end
 local menu={}
-local action={name="usage",kind="lua"}
+local action={name="agent_usage",kind="lua"}
 local calls=0
-rex.args={refresh=true}
+local flavor={flavor="org.entwining.agent_usage"}
+rex.args={refresh=true,id="studio",origin="laptop"}
 rex.call=function(method,args)
+  if method=="server.status" then return {host_id="studio"} end
+  if method=="block_creator.list" then return {creators={{flavors={flavor}}}} end
   if method=="client.keymap" then return menu end
-  assert(method=="client.action" and args.action=="usage" and not args.session_id)
+  assert(method=="client.action" and args.action=="agent_usage" and not args.session_id)
   assert(args.args.read_quotas.refresh)
   calls=calls+1
   return {result={rows={{provider="Claude"}}}}
 end
-assert(read().rows[1].warning=="Load Usage on this Mac")
+assert(read().rows[1].warning=="Load Agent Usage on this host")
 menu.actions={action}
-assert(read().rows[1].warning=="Load Usage on this Mac")
+assert(read().rows[1].warning=="Load Agent Usage on this host")
 action.args={properties={read_quotas={type="boolean"}}}
-assert(read().rows[1].warning=="Load Usage on this Mac")
+assert(read().rows[1].warning=="Load Agent Usage on this host")
 action.args.properties.read_quotas.type="object"
+flavor.flavor="unrelated"
+assert(read().rows[1].warning=="Load Agent Usage on this host")
+flavor.flavor="org.entwining.agent_usage"
+rex.args.id=nil
+assert(read().rows[1].warning=="Check device identity")
+rex.args.id="changed"
+assert(read().rows[1].warning=="Check device identity")
+rex.args.id,rex.args.origin="studio","studio"
+assert(read().rows[1].warning=="Check device identity")
+rex.args.origin="laptop"
 assert(read().rows[1].provider=="Claude" and calls==1)
 ''')
 
     @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex config checks run separately")
     def test_remote_session(self):
-        shutil.copyfile(ROOT/"usage.lua",self.home/"usage.lua")
+        shutil.copyfile(ROOT/"agent_usage.lua",self.home/"agent_usage.lua")
         self.check_config(self.home,'''
 local run,request
 rex.action=function(action) run=action.run end
-local usage=require("usage")
+local usage=require("agent_usage")
 usage.snapshots={"~/local.json"}
 usage.sources={auto=false}
-usage.peers={"Studio"}
 local ctx={server="Studio",session_id="session:remote",block_id="block:target"}
-local entry={flavor="other.usage"}
+local entry={flavor="other.agent_usage"}
 rex.call=function(method,args)
   if method=="block_creator.list" then return {creators={{flavors={entry}}}} end
   assert(method=="client.action")
@@ -905,10 +890,10 @@ rex.call=function(method,args)
   return {}
 end
 local ok,err=pcall(run,ctx)
-assert(not ok and err:find("Install Usage") and not request)
-entry.flavor="org.entwining.usage"
+assert(not ok and err:find("Load Agent Usage") and not request)
+entry.flavor="org.entwining.agent_usage"
 run(ctx)
-assert(request.action=="usage" and request.session_id==ctx.session_id and request.block_id==ctx.block_id)
+assert(request.action=="agent_usage" and request.session_id==ctx.session_id and request.block_id==ctx.block_id)
 for key in pairs(request) do
   assert(key=="action" or key=="session_id" or key=="block_id")
 end
@@ -916,20 +901,23 @@ local reads=0
 rex.exec=setmetatable({login_path=function() return "/bin" end},{__call=function(_,cmd,opts)
   reads=reads+1
   local query=rex.json.decode(cmd[4])
-  assert(query.refresh and query.sources.auto==false and not query.sources.go and not query.peers)
+  assert(query.refresh and query.sources.auto==false and not query.sources.go)
   assert(query.snapshots[1]=="~/local.json")
   return {ok=true,stdout='{"rows":[{"provider":"Codex"}]}'}
 end})
 local result=run({},{read_quotas={refresh=true,sources={auto=true,go=true},snapshots={"~/other.json"}}})
 assert(reads==1 and result.rows[1].provider=="Codex")
+usage.share=false
+assert(run({},{read_quotas={share=true}}).rows[1].warning=="Sharing off" and reads==1)
 ''')
 
     @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex config checks run separately")
     def test_host_settings(self):
-        for module in ("usage.lua","panel.lua"):
-            shutil.copyfile(ROOT/"usage.lua",self.home/module)
-        self.check_config(self.home,'''
+        for module in ("agent_usage.lua","panel.lua"):
+            shutil.copyfile(ROOT/"agent_usage.lua",self.home/module)
+        self.check_config(self.home,INVENTORY+'''
 local run,options
+rex.call=function(method) assert(method=="server.status") return {host_id="laptop",instance_id="here"} end
 rex.action=function(action) run=action.run end
 rex.session={
   view=function() return {windows={{window_id="w",layers={}}},active_window_id="w",revision=1} end,
@@ -938,7 +926,7 @@ rex.session={
     return true
   end
 }
-local usage=require("usage")
+local usage=require("agent_usage")
 local ctx={session_id="local"}
 local function invalid(key,value)
   usage[key]=value
@@ -946,12 +934,11 @@ local function invalid(key,value)
   assert(not ok and err:find("usage."..key,1,true) and not err:find("private"),tostring(err))
   usage[key]=nil
 end
-invalid("peers",{"Studio","Studio"})
-invalid("peers",{" "})
-invalid("peers",{"ssh://Studio"})
-invalid("peers",{"Mac Mini",false})
-invalid("peers",{{name="Studio",sources={auto=false}}})
-invalid("peers",{[2]="Studio"})
+invalid("snapshots","private")
+invalid("snapshots",{[2]="private"})
+invalid("snapshots",{path="private"})
+invalid("snapshots",{false})
+invalid("share","false")
 invalid("sources",{"codex"})
 invalid("aliases",{Claude=true})
 invalid("sources",{go="private"})
@@ -959,7 +946,6 @@ usage.sources={go=true,codex=false}
 usage.snapshots={"~/local.json"}
 usage.device="Studio"
 usage.agy="Ultra"
-usage.peers={"Mac Mini","Studio"}
 run(ctx)
 local panel={on={},options=options,every=function() end,after=function() end}
 function panel:redraw()
@@ -971,7 +957,8 @@ rex.after=function(_,fn) fn() end
 local now=os.time()
 os.time=function() return now end
 local commands,starts,slowFirst={},0,false
-rex.exec={login_path=function() return "" end,start=function(cmd)
+selected({"Mac Mini","Studio"})
+rex.exec.start=function(cmd)
   local host=cmd[1]=="python3" and "local" or cmd[4]
   commands[host]=cmd
   starts=starts+1
@@ -988,14 +975,15 @@ rex.exec={login_path=function() return "" end,start=function(cmd)
     if slow and timeout then slow=false return nil,"timeout" end
     return {ok=true,stdout=rex.json.encode({rows={row}})}
   end}
-end}
+end
 require("panel")
 panel:create()
 assert(starts==3 and commands.Studio and commands["Mac Mini"])
 local a=rex.json.decode(commands["local"][4])
 assert(a.agy=="Ultra" and a.sources.go and a.sources.codex==false and a.snapshots[1]=="~/local.json")
 local mini=commands["Mac Mini"]
-assert(mini[1]=="rex" and mini[#mini]=="refresh=false")
+local request=rex.json.decode(mini[#mini])
+assert(mini[1]=="rex" and request.refresh==false and request.origin=="laptop" and request.id=="host-1")
 local work,personal=panel.rows[1],panel.rows[2]
 assert(#panel.rows==2 and work.host=="Shared" and personal.host=="Mac Mini")
 assert(work.meters[1].left==30 and work.meters[2].left==60)
@@ -1013,7 +1001,7 @@ assert(#panel.rows==1 and panel.rows[1].meters[1].left==10)
 panel.nextRead=0
 panel:key{key="r"}
 assert(starts==6 and #panel.rows==1)
-assert(commands.Studio[#commands.Studio]=="refresh=true")
+assert(rex.json.decode(commands.Studio[#commands.Studio]).refresh==true)
 panel:key{key="tab"}
 panel:key{key="r"}
 assert(position("All hosts")==hosts and position("Q")==quit)
@@ -1023,7 +1011,9 @@ for _,name in ipairs({"Premium","Standard","Flash"}) do
 end
 panel.hosts[1].rows={
   {provider="agy",note="CLI",user="id",meters=meters},
-  {provider="Cursor",note="Magpie",meters={{group="",window="Month",left=50,observed=1,reset=0}}}
+  {provider="Cursor",note="Magpie",observed=now,
+    meters={{group="",window="Month",left=50,observed=now,reset=0}},
+    extras={{label="Included",value="$12",expires=now+86400}}}
 }
 for i=1,3 do panel:key{key="tab"} end
 position("Remaining",12)
@@ -1036,8 +1026,13 @@ local _,percent=position("50%",12)
 assert(month==percent)
 panel:key{key="right"}
 local _,title=position("Cursor")
-local _,source=position("Local · Studio · Magpie")
+local _,source=position("Session · Studio · Magpie")
 assert(title==source)
+local expiry,updated=os.date("%m-%d %H:%M",now+86400),os.date("%m-%d %H:%M",now)
+local x,y=position(expiry)
+local updatedX,updatedY=position(updated)
+assert(x+#expiry==position("Resets / Expires")+#"Resets / Expires")
+assert(updatedX+#updated==position("Updated")+#"Updated" and updatedY==y)
 panel:key{key="left"}
 panel:key{key="down"}
 assert(panel.selected==1)
@@ -1111,23 +1106,24 @@ position("Sonnet",13)
         self.install("claude",fixture("claude",OTHER))
         other,work,_ = self.collect()
         replies = {"Local":[codex], "Mini":[claude], "Studio":[other,work], "Air":[agy]}
-        shutil.copyfile(ROOT/"usage.lua",self.home/"usage.lua")
-        self.check_config(self.home,"local rows=rex.json.decode([==["+json.dumps(replies)+"]==])\n"+'''
-local panel={on={},options={settings={peers={"Mini","Studio","Air"}}},every=function() end}
+        shutil.copyfile(ROOT/"agent_usage.lua",self.home/"agent_usage.lua")
+        self.check_config(self.home,INVENTORY+"local rows=rex.json.decode([==["+json.dumps(replies)+"]==])\n"+'''
+local panel={on={},options={id="home",instance="here",settings={device="Local"}},every=function() end}
 rex.block_type=function() return panel end
 rex.tui={style=function() return function(text) return text end end}
 rex.after=function(_,fn) fn() end
 local ready={Air=1,Studio=2,Mini=3,Local=4}
 local frame=1
-rex.exec={login_path=function() return "" end,start=function(cmd)
+selected({"Mini","Studio","Air"})
+rex.exec.start=function(cmd)
   local host=cmd[1]=="python3" and "Local" or cmd[4]
   local function pending() return frame<ready[host] end
   return {running=pending,wait=function()
     if pending() then return nil,"timeout" end
     return {ok=true,stdout=rex.json.encode({rows=rows[host]})}
   end}
-end}
-require("usage")
+end
+require("agent_usage")
 local function checkFrame(width,height)
   local agent,quota,selected,quit
   panel:draw{width=width,height=height,print=function(_,x,y,text)
@@ -1168,18 +1164,195 @@ panel:key{key="r"}
 bottom()
 ''')
 
+    @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex config checks run separately")
+    def test_device_selection(self):
+        shutil.copyfile(ROOT/"agent_usage.lua",self.home/"agent_usage.lua")
+        directory = PLUGIN.split("local directory = [=[")[1].split("]=]")[0]
+        self.check_config(self.home,"local function directory()\n"+directory+'''
+end
+local panel={on={},options={id="home",instance="here",settings={}},
+  every=function() end,redraw=function() end}
+rex.block_type=function() return panel end
+local bold={}
+rex.tui={style=function(style) return function(text)
+  if style.bold then bold[text]=true end
+  return text
+end end}
+rex.after=function(_,fn) fn() end
+local routes={hash="1",hosts={
+  {id="a",label="Desk"}, {id="b",label="Alias"}, {id="c",label="Mini",host_id="mini"},
+  {id="d",label="Other"}, {id="e",label="Self",host_id="home"},
+  {id="f",label="Pair",endpoints={"pair://elsewhere"}}, {label="No ID"},
+}}
+local stored,unavailable
+rex.fs={home_dir=function() return "/home" end,mkdir=function() return true end,
+  exists=function(path) return path=="/System/Library" or stored~=nil end,read=function() return stored end,
+  write=function(_,value) stored=value return true end}
+rex.call=function(method)
+  if method=="server.status" then return {host_id="home",instance_id="here"} end
+  assert(method=="hosts.list")
+  return routes
+end
+local function response(data) return {ok=true,stdout=rex.json.encode(data)} end
+local ids={Desk="desk",Alias="desk",Mini="mini"}
+local reads,checks={},{}
+rex.exec=setmetatable({login_path=function() return "" end,start=function(cmd)
+  local name=cmd[1]=="python3" and "home" or cmd[4]
+  assert(name~="Other","Contacted an unrelated Mac")
+  local data
+  if name~="home" and cmd[#cmd-1]~="--args" then
+    checks[name]=(checks[name] or 0)+1
+    data={id=ids[name]}
+  else
+    local id=name=="home" and "home" or rex.json.decode(cmd[#cmd]).id
+    assert(id and (id=="home" or ids[name]==id))
+    reads[id]=(reads[id] or 0)+1
+    local m={group="",window="Week",left=reads[id],observed=reads[id],reset=0}
+    data={rows={{provider="agy",localId="same",meters={m}}}}
+  end
+  return {running=function() return false end,wait=function() return response(data) end}
+end},{__call=function(_,cmd)
+  if cmd[1]=="/usr/sbin/scutil" then return {ok=true,stdout="My’s Laptop"} end
+  if unavailable then return {ok=false,timed_out=true} end
+  rex.args=rex.json.decode(cmd[#cmd])
+  return response(directory())
+end})
+require("agent_usage")
+local function keys(...)
+  for _,key in ipairs({...}) do panel:key{key=key} end
+end
+local function click(label)
+  local point
+  panel:draw{width=84,height=19,print=function(_,x,y,text)
+    if text==label then point={x=x,y=y,kind="press",button="left"} end
+  end}
+  panel.on.mouse(panel,assert(point))
+end
+local function footer(width)
+  local x={}
+  panel:draw{width=width,height=19,print=function(_,col,row,text)
+    if row==18 then x[text]=col end
+  end}
+  return x
+end
+panel:create()
+assert(#panel.hosts==1 and panel.hosts[1].name=="Laptop" and reads.home==1)
+click("Devices")
+local before=footer(84)
+assert(bold.D and bold.Space and bold.A and bold.Enter and bold.Esc)
+click("Select all")
+local after=footer(82)
+assert(panel.devices[4].checked and after.Space==before.Space and after.A==before.A)
+assert(after.Esc==before.Esc-2 and after.Enter==before.Enter-2)
+click("Clear all")
+assert(not panel.devices[4].checked)
+panel.on.mouse(panel,{kind="wheel",dy=-1})
+assert(panel.picker.index==1)
+keys("up","pagedown")
+assert(panel.picker.index==4)
+keys("pageup")
+assert(panel.picker.index==1)
+click("Desk")
+assert(panel.devices[1].checked)
+click("Cancel")
+assert(not panel.picker and not stored and not next(checks))
+keys("d","space")
+routes.hash="2"
+keys("enter")
+assert(not stored and not next(checks))
+keys("esc","d","a","up","space","enter")
+assert(#panel.hosts==3 and reads.desk==1 and reads.mini==1 and reads.home==1)
+assert(#panel.rows==3 and checks.Desk==1 and checks.Mini==1)
+keys("tab","tab","tab","right")
+assert(panel.rows[panel.selected].host=="Mini")
+panel.nextRead=0
+keys("r")
+assert(panel.detail and panel.rows[panel.selected].host=="Mini")
+assert(reads.home==2 and reads.desk==2 and reads.mini==2 and checks.Mini==1)
+routes.hosts[1].label="Renamed"
+ids.Renamed="desk"
+panel:create()
+assert(panel.hosts[2].name=="Renamed" and reads.desk==2 and reads.home==2)
+routes.hosts[1].id="replacement"
+routes.hosts[2].host_id="replacement"
+panel:create()
+assert(#panel.rows==2 and panel.rows[2].host=="Mini" and reads.mini==2)
+ids.Renamed="home"
+keys("d","space","enter")
+assert(panel.picker and reads.home==2 and reads.desk==2)
+ids.Renamed=nil
+keys("enter")
+assert(panel.picker and reads.desk==2)
+keys("esc","d","down","down","space","enter")
+assert(#panel.hosts==1)
+panel:create()
+assert(#panel.rows==1 and reads.home==2)
+
+-- Another session saves a selection while this picker is open.
+keys("d","down","down","space")
+stored=rex.json.encode({revision=7,c="mini"})
+keys("enter")
+assert(panel.picker and rex.json.decode(stored).revision==7)
+keys("esc","d")
+assert(panel.devices[3].checked)
+keys("left")
+assert(not panel.picker and #panel.hosts==1 and #panel.rows==1)
+panel:create()
+assert(#panel.hosts==2 and #panel.rows==2 and reads.mini==3)
+
+ids.Mini="studio"
+keys("d","down","down","space","space","enter")
+assert(panel.picker and panel.devices[3].problem=="changed" and not reads.studio)
+keys("esc")
+routes.hosts[3].host_id=nil
+keys("d","down","down","space","space","enter")
+assert(not panel.picker and reads.studio==1 and rex.json.decode(stored).c=="studio")
+
+unavailable=true
+panel.nextRead=0
+keys("r")
+assert(panel.unavailable and #panel.rows==1 and reads.studio==1)
+unavailable=false
+keys("d","esc")
+assert(not panel.unavailable and #panel.rows==2 and panel.hosts[2].id=="studio")
+
+local pending
+rex.after=function(_,fn) pending=fn end
+unavailable=true
+panel.nextRead=0
+keys("r")
+unavailable=false
+keys("d","esc")
+pending()
+pending()
+assert(panel.hosts[2].id=="studio" and reads.studio==3)
+
+panel.nextRead=0
+keys("r","d","down","down","space","enter")
+assert(panel.picker.busy)
+keys("esc")
+pending()
+assert(not panel.picker and #panel.rows==2 and rex.json.decode(stored).revision==8)
+''')
+
     @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex layout checks run separately")
     def test_layouts(self):
-        for subdir,module in (("rex-plugins","rex-plugins.usage"),("","usage")):
-            layout = self.home/module
-            if subdir:
-                shutil.copytree(ROOT,layout/subdir,ignore=shutil.ignore_patterns(".git",".claude",".codex",".pi"))
-            else:
-                layout.mkdir()
-                shutil.copyfile(ROOT/"usage.lua",layout/"usage.lua")
-            result = self.check_config(layout,f'require("{module}")\n')
-            self.assertEqual([a["name"] for a in result["actions"]],["usage"])
-            self.assertFalse(result["bindings"])
+        clone = self.home/"clone"
+        shutil.copytree(ROOT,clone/"rex-plugins",symlinks=True,
+                        ignore=shutil.ignore_patterns(".git",".claude",".codex",".pi"))
+        result = self.check_config(clone,'''require("rex-plugins.confirm_close")
+require("rex-plugins.quote_selection")
+require("rex-plugins.agent_usage")
+''')
+        self.assertCountEqual([a["name"] for a in result["actions"]],
+                              ["confirm_close","confirm_close_tab","quote_selection","agent_usage"])
+        self.assertFalse(result["bindings"])
+        single = self.home/"single"
+        single.mkdir()
+        shutil.copyfile(ROOT/"agent_usage.lua",single/"agent_usage.lua")
+        result = self.check_config(single,'require("agent_usage")\n')
+        self.assertEqual([a["name"] for a in result["actions"]],["agent_usage"])
+        self.assertFalse(result["bindings"])
 
 if __name__=="__main__":
     unittest.main()

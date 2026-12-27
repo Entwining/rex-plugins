@@ -1,26 +1,44 @@
-# Usage
+# Agent Usage
 
-After [loading the plugin](../README.md#usage), press ⇧⌘P in a Rex tab and choose **Show Agent Usage**. Start with your existing CLI logins. Opening the panel can contact those providers.
+After [loading the plugin](../README.md#agent_usage), press ⇧⌘P in a Rex tab and choose **Show Agent Usage**. Start with your existing CLI logins. Opening the panel can contact those providers.
 
-The panel runs on the Mac hosting the session. For example, if you use Rex on a laptop and open Usage in a Mac Mini session, load the plugin on both Macs. The panel uses the Mini’s logins, settings and peer list. To see the laptop’s accounts too, add it to the [Mini’s peers](#other-macs-and-account-names).
+The session host runs the panel. If you open a Mac mini tab on a laptop, you see the mini’s accounts. Load the plugin on both Macs and [select the laptop](#compare-hosts) to include its accounts too.
+
+You can use the same `init.lua` on each Mac. For example, to load all three plugins from a clone, use these lines.
+
+```lua
+require("rex-plugins.confirm_close")
+require("rex-plugins.quote_selection")
+require("rex-plugins.agent_usage")
+```
 
 ## Read a quota
 
-Use ↑ and ↓ to select an account. ↑ from the first account wraps to the last. Click a row or press → or Enter for its limits, reset times and balances. Scroll or use Page Up and Page Down to move through long lists and details. Esc returns to the list or closes it. Times use the panel Mac’s time zone.
+Use ↑ and ↓ to move between accounts. Click any highlighted row or press → or Enter to see all the account’s limits. Press ← or Esc to go back. Q closes the panel.
 
-Check both the account limit and any limit for the model you want. For example, Claude can have weekly quota left while Fable has reached its own weekly limit.
+In the account and device lists, ↑ and ↓ wrap at the ends. In details they scroll. The scroll wheel, Page Up and Page Down always stop at the ends.
 
-When accounts use other periods, such as a month, **Remaining** pairs each percentage with its period. A dash means the reading is missing or the window ended. A measured zero stays at 0%. **Updated** shows the age of the oldest reading on that line.
+Check both the account limit and any limit for the model you want. Claude can have weekly quota left while Fable has reached its own weekly limit.
 
-The footer shows when the lowest remaining percentage resets, among windows with a known reset time. **Usage restricted** means Codex has blocked ordinary usage, even if a window has quota left. Codex groups banked resets by expiry. **Expiry unknown** means the total includes resets without details. **Next expiry** applies to the earliest reset in an imported total.
+Antigravity groups models that share limits. In **Gemini**, Flash and Pro share a five-hour limit and a weekly limit. Each limit has its own reset time. **Claude + GPT** is a separate group.
+
+When accounts use other periods, such as a month, **Remaining** pairs each percentage with its period. A dash means a reading is missing or the window ended. A measured zero stays at 0%. **Usage restricted** means Codex has blocked ordinary usage, even if a window has quota left.
+
+The reset hint below the list picks the lowest percentage left among this account’s windows with a known future reset. A tie goes to the earlier reset. For example, **Gemini · Week · 65% left** refers to Gemini’s weekly quota, even if its five-hour quota resets sooner.
+
+**Updated** shows the age of the oldest reading on each list row. In details, it shows when the host read the quota. Consecutive windows in the same group share a timestamp only if the source and time match. All times use the session host’s time zone.
+
+When the panel is narrower than 83 columns, the list hides **Plan** and **Updated**. Open details to see them. Below 76 columns, details show times on a second line.
+
+**Resets / Expires** shows when a limit resets or a balance expires. Usage groups Codex banked resets by expiry. **Expiry unknown** means the total includes resets without details. **Next** marks the earliest expiry in an imported total.
 
 ## Refresh
 
-If you just switched accounts, press **R**. **Refresh all** checks every configured Mac, even in a filtered list or an account’s details. After a check finishes, the open panel waits ten seconds before accepting another refresh.
+If you just switched accounts, press **R**. **Refresh all** checks the session host and all selected hosts, even in a filtered list or an account’s details. After a check finishes, the open panel waits ten seconds before accepting another refresh.
 
-Usage remembers the last session’s results in memory. Reopen in that session within 30 seconds to see the same accounts without another login check. From 30 seconds to five minutes, Usage shows **Previous reading** while it checks again. It retries offline Macs on the next open.
+Usage remembers the last session’s results in memory. Reopen in that session within 30 seconds to see the same accounts without another login check. From 30 seconds to five minutes, Usage shows **Previous reading** while it checks again. It retries offline hosts on the next open.
 
-Each Mac caches Codex, Claude and Copilot results for five minutes and Antigravity and direct API results for fifteen. Check **Updated** to see when the quota was measured. Rate limits and other failures use the same interval. After a timeout or connection failure, try again in one minute.
+Each host caches Codex, Claude and Copilot results for five minutes and Antigravity and direct API results for fifteen. Check **Updated** to see when the quota was measured. Rate limits and other failures use the same interval. After a timeout or connection failure, try again in one minute.
 
 **Cached** means Usage reused a previous check. **Last known** marks an older sample after a failed check or an expired OpenUsage snapshot.
 
@@ -31,30 +49,46 @@ Usage looks for installed commands and checks supported app bundles. **Desktop �
 - Codex reports its account and rate limits through `codex app-server`. After switching workspaces with the same email, check **Updated**. Codex may report the same user and workspace name until the next rate limit check.
 - Claude Code 2.1.328 and later in the 2.1 series can supply a [structured report for the built-in `/usage` command](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusagereport). Usage checks the CLI version and subscription login first. A status line is optional.
 - Antigravity reports its login through `agy login --status` and [model quotas through `agy usage --json`](https://antigravity.google/docs/cli/commands/usage/). The plan stays blank if the CLI omits it.
-- GitHub Copilot uses the installed `copilot` CLI’s account and quota methods. The short GH label distinguishes logins without showing the full username.
-- Grok and compatible Grok Build aliases use the CLI’s plan report with an existing agent service. Older Grok builds can report billing over ACP. Session token counts do not measure the remaining subscription.
+- GitHub Copilot needs a `copilot` CLI that reports the active account and quota meters. The short GH label distinguishes logins without showing the full username.
+- Grok and Grok Build need a running agent service and a plan report from `grok usage --json`. If the command only reports session tokens, the panel shows **Unsupported CLI**.
 - Muse Code reports allowances through `muse usage --json`. MiniMax reports plan windows through `mmx quota show --output json`. A cash balance alone does not tell you how much of a MiniMax plan remains.
-- Legacy Cursor and Devin CLIs can report a login without a quota. For those accounts, [choose a direct API](#direct-apis) or use a saved reading.
+- `cursor-agent` and Devin can report a login without a quota. To see the quota, [choose a direct API](#direct-apis) or use a saved reading.
 
-## Other Macs and account names
+## Compare hosts
 
-Add optional settings after `local usage = require("rex-plugins.usage")` in `init.lua`, then run `rex config reload`. Use `require("usage")` for a single-file install.
+Press **D** in the account list to open **Devices**. **Session on** names the host that remembers your selection across tabs. Its own accounts are always included.
 
-Load Usage on each Mac. On the Mac hosting your tab, list each trusted peer once, using its exact name from `rex hosts`. If you sync `init.lua`, leave the current Mac out of its own list.
+Choose which hosts to read quotas from. Press **Space** or click a row to toggle it. **A** selects or clears all entries. **Enter** saves. **Esc** or ← cancels. Other open panels pick up changes on refresh or reopen.
 
-```lua
-usage.peers = { "Mac Mini", "Studio" }
-```
+New hosts start unchecked. Usage verifies newly selected hosts before saving. If one is offline, uncheck it or try again later. Two names for one server count once. Renaming an entry keeps the selection if the Rex entry ID stays the same.
 
-Each Mac [chooses its own sources](#choose-sources) and can reply whenever its Rex server is reachable, even with no tabs open. It returns masked accounts, comparison hashes, plans and readings. Usage only contacts the Macs listed on the session host. **Load Usage on this Mac** means the named Mac needs the current plugin.
+The session host saves selected Rex entry IDs and server IDs under `~/Library/Application Support/rex/` on macOS or `$XDG_STATE_HOME/rex/` on Linux (default `~/.local/state/rex/`).
 
-Use **All hosts** to compare accounts and Tab to see what each Mac reported. Two Macs signed into different Codex accounts get separate rows. Two Macs reporting the same Claude login and organization share one row marked **Shared**. Its newest active weekly reading can come from one Mac and its Fable reading from another. Details identify the source of each reading.
+Each selected host [chooses its own sources](#choose-sources) and returns masked accounts, comparison hashes, plans and readings. It never forwards the request to other hosts. Set `usage.share = false` on a host to withhold its readings.
 
-Usage combines readings across Macs only when the provider, email and account or organization ID match. Different organizations stay separate even with the same email. Antigravity and saved files stay separate on each Mac.
+Use **All hosts** to compare accounts and Tab to see what each host reported. Two Macs signed into different Codex accounts get separate rows. Two Macs reporting the same Claude login and organization share one row marked **Shared**. Its newest active weekly reading can come from one Mac and its Fable reading from another. Details identify the source of each reading.
 
-To name an account, copy the agent name and masked email from details. An alias applies to every matching row across all Macs, even when two accounts have the same masked email. Labels never determine whether accounts share a quota.
+Usage combines readings only when the provider, email and account or organization ID match. Antigravity and saved files stay separate on each host.
 
-`device` labels the local Mac. If Antigravity omits the plan, `agy` supplies a label for that Mac. Check it after switching logins.
+### If a host is missing
+
+**D** appears when the session runs on the default Rex server and its [host list](https://www.superlogical.com/rex/docs/reference/api#hostslist) has another host you can select. The picker skips `pair://` routes and entries without a stable ID.
+
+| Message | What to do |
+| --- | --- |
+| **D Retry** | Press D to reload the saved selection. If the list was unavailable on open or refresh, only the session host was queried. |
+| **Devices changed** or **Not saved** | Press Esc, then D to see the latest selection before editing again. |
+| **Check device identity** | Verify the destination in Rex. If the change was intentional, uncheck the host, check it again and press Enter. |
+| **Identity changed** | The server differs from the one Rex expects. Check the host entry in Rex before retrying. |
+| **Load Agent Usage on this host** | Load `agent_usage.lua` on the selected host and run `rex config reload` there. |
+
+## Optional settings
+
+Replace the import with `local usage = require("rex-plugins.agent_usage")` or `local usage = require("agent_usage")` for a single file. Add settings below it, then run `rex config reload`.
+
+To name an account, copy the agent name and masked email from details. An alias applies to every matching row across all hosts, even when two accounts have the same masked email. Labels never determine whether accounts share a quota.
+
+`device` overrides the computer name or hostname shown when this host runs the session. If Antigravity omits the plan, `agy` supplies a label for that host. Check it after switching logins.
 
 ```lua
 usage.device = "Laptop"
@@ -72,15 +106,15 @@ Set a source to `true` to include it or `false` to skip it. For example, to add 
 usage.sources = { go = true, claude = false }
 ```
 
-Set `usage.sources = { auto = false, codex = true }` to check only Codex or `usage.sources = { auto = false }` to read only the files in `snapshots`. If a Mac shows **Invalid sources**, check the spelling of every source on that Mac, including disabled ones.
+Set `usage.sources = { auto = false, codex = true }` to check only Codex or `usage.sources = { auto = false }` to read only the files in `snapshots`. If a host shows **Invalid sources**, check the spelling of every source on that host, including disabled ones.
 
 ### Direct APIs
 
 With discovery on, selecting `cursor-api`, `devin-api`, `minimax` or `minimax-cn` replaces the corresponding automatic CLI check. Include the CLI name explicitly to run both, as in `{ ["cursor-api"] = true, cursor = true }`.
 
-Direct API queries require curl 8.3 or later. Enable a source only if the Rex server on that Mac already has a credential for the listed service and region. Usage sends it to that service, even if your agent uses a proxy. Keep credentials out of `init.lua`. Usage does not import browser sessions or search for keys in other apps. A service can change or retire a private endpoint.
+Direct API queries require curl 8.3 or later. Enable a source only if the Rex server on that host already has a credential for the listed service and region. Usage sends it to that service, even if your agent uses a proxy. Keep credentials out of `init.lua`. Usage does not import browser sessions or search for keys in other apps. A service can change or retire a private endpoint.
 
-| Source | Plan or account | Environment on the Mac running the query |
+| Source | Plan or account | Environment on the host running the query |
 | --- | --- | --- |
 | `go` | [OpenCode Go](https://opencode.ai/docs/console/go/#usage) | `OPENCODE_GO_API_KEY` |
 | `zai` | Z.ai Coding Plan | `Z_AI_API_KEY` |
@@ -88,11 +122,11 @@ Direct API queries require curl 8.3 or later. Enable a source only if the Rex se
 | `kimi` | Kimi Code on api.kimi.com | `KIMI_CODE_API_KEY` |
 | `minimax` or `minimax-cn` | MiniMax plan on api.minimax.io or api.minimax.cn | `MINIMAX_API_KEY` or `MINIMAX_CN_API_KEY` respectively |
 | `mistral` | Mistral Vibe monthly budget | `MISTRAL_API_KEY` |
-| `ollama` | Ollama Cloud included and purchased credits or legacy limits | `OLLAMA_API_KEY` |
+| `ollama` | Ollama Cloud included and purchased credits | `OLLAMA_API_KEY` |
 | `cursor-api` | Cursor individual plan on api2.cursor.sh | `CURSOR_ACCESS_TOKEN` |
 | `devin-api` | Devin daily and weekly quotas on app.devin.ai | `DEVIN_BEARER_TOKEN` and `DEVIN_ORGANIZATION` (an `org_` ID) |
 
-API readings stay separate across Macs. A matching plan or CLI login alone cannot prove that an API key belongs to that account.
+API readings stay separate across hosts. A matching plan or CLI login alone cannot prove that an API key belongs to that account.
 
 ### Saved readings
 

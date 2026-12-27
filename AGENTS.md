@@ -2,6 +2,8 @@
 
 Each plugin is one Lua file at the repository root. Requiring it registers its actions with `rex.action`; it binds no keys. Its README section under Plugins is headed by the file name without `.lua` and gives what it does, its minimum Rex version, and suggested bindings. Users either clone the repository into Rex's configuration directory and `require("rex-plugins.<plugin>")`, or download the file alone and `require("<plugin>")`, so a plugin must not require or read another file in this repository. Scripts it runs, such as JavaScript for `osascript`, stay inline.
 
+When an interface changes, update its callers, examples and tests together. Remove the old interface and any code that exists only for backward compatibility.
+
 Rex runs plugins in Lua 5.1 on the server, with the API in the [Lua reference](https://www.superlogical.com/rex/docs/reference/lua). An action runs on the server of the Mac where its key is pressed, also for a pane hosted on another machine.
 
 ## Checks
@@ -23,6 +25,14 @@ A change to its close flow keeps all of these, and the app check covers each:
 - It follows Rex's Undo Close time limit and the Keep session choice of Closing last tab.
 
 Earlier designs traded one of these for another, such as closing through the app, which asked twice. Prefer the design that keeps them all with the least mechanism.
+
+## `agent_usage`
+
+Compare the account list, details and device picker in Rex at the same size with sample data. Check a narrow pane and a list long enough to scroll. Switch views and filters as results arrive. The table edges, header rule and common shortcuts should stay in place.
+
+Use Rex’s frame. Put a horizontal rule below the header. Separate agents in the list and model groups in details. Omit detail rules that would push readings off screen. Keep rows within a group together. Left-align text and right-align amounts and times, including their headers. Put filters or the session host at the top, instructions above choices, and notes above the shortcuts. Keep navigation on the left and actions on the right.
+
+Bold the active view and available keys. Dim labels and dates. Reserve red and yellow for low quotas. Use the row background for focus and checkboxes for inclusion. Check that ← and Esc return to the list without saving and that scrolling stops at either end even where arrow keys wrap.
 
 ## Commits
 

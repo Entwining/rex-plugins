@@ -4,7 +4,7 @@ Each plugin adds actions to the [Rex](https://www.superlogical.com/rex) Command 
 
 ## Install
 
-Install on the Mac where you use Rex, even for remote panes. Clone the repository beside your Rex `init.lua` (usually in `~/.config/rex`).
+On the Mac where you use Rex, clone the repository beside your Rex `init.lua` (usually in `~/.config/rex`).
 
 ```sh
 git clone https://github.com/Entwining/rex-plugins.git ~/.config/rex/rex-plugins
@@ -53,7 +53,7 @@ Requires Rex 1.0.1-preview.1 or later and Rex Server 1.0.2-preview.1 or later on
 
 ### `usage`
 
-In a local Rex session, choose **Show Agent Usage** to see how much quota you have left and when it resets. Usage checks [supported clients](docs/usage.md#automatic-discovery) such as Codex, Claude Code, Antigravity and GitHub Copilot with your existing logins.
+Choose **Show Agent Usage** to see how much quota you have left and when it resets. Usage checks [supported clients](docs/usage.md#automatic-discovery) such as Codex, Claude Code, Antigravity and GitHub Copilot with your existing logins. You can also [query providers directly](docs/usage.md#direct-apis) or [read saved quotas](docs/usage.md#saved-readings).
 
 ```lua
 local usage = require("rex-plugins.usage")
@@ -62,6 +62,6 @@ local usage = require("rex-plugins.usage")
 
 Press → or Enter for details, ← or Esc to go back, R to refresh all accounts and Q to close. Running the action again returns to the same panel in that tab.
 
-To [compare accounts across Macs](docs/usage.md#other-macs-and-account-names), set `usage.peers = { "Mac Mini", "Studio" }` using names from `rex hosts`. Each Mac can also [query providers directly](docs/usage.md#direct-apis) or [read saved quotas](docs/usage.md#saved-readings).
+To [compare accounts across Macs](docs/usage.md#other-macs-and-account-names), load Usage on each Mac. On the Mac hosting your tab, list the others by name from `rex hosts`, as in `usage.peers = { "Mac Mini", "Studio" }`. Each Mac uses its own logins and settings, even with no tabs open.
 
-Requires [Rex Server 1.1.0-preview.2](https://www.superlogical.com/rex/changelog) or later on the Mac running the panel, Rex Server 1.0.2-preview.1 or later on peers and Python 3.9+ on each Mac.
+Requires [Rex Server 1.1.0-preview.2](https://www.superlogical.com/rex/changelog) or later wherever you load Usage and Python 3.9+ on each Mac.

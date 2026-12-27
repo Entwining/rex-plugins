@@ -1,8 +1,29 @@
 local flavor = "org.entwining.usage"
 
-if not rex.block_type then
+local function query(settings, refresh)
+  return rex.json.encode{
+    sources=settings.sources, snapshots=settings.snapshots, claudeFile=settings.claudeFile,
+    agy=settings.agy, refresh=refresh,
+  }
+end
+
+local function hostRows(result, localHost)
+  local warning = localHost and "Unavailable" or "Offline"
+  if result and result.timed_out then
+    warning = "Timed out"
+  elseif result and result.ok then
+    local ok, data = pcall(rex.json.decode, result.stdout)
+    if ok and type(data)=="table" and type(data.rows)=="table" then
+      if data.rows[1] then return data.rows end
+      warning = "No supported sources"
+    end
+  end
+  return {{provider="Host", warning=warning}}
+end
+
+local function register(module, collect)
   local settings = {}
-  rex.plugin{ name = "usage", module = ... }
+  rex.plugin{ name = "usage", module = module }
 
   -- Check the original Lua keys before JSON can drop or stringify them.
   local function list(values, path)
@@ -14,46 +35,35 @@ if not rex.block_type then
     end
   end
 
-  local function check(host, path)
-    for key, value in pairs(host) do
-      if key=="sources" or (host==settings and key=="aliases") then
+  local function validate()
+    for key, value in pairs(settings) do
+      if key=="sources" or key=="aliases" then
         local kind = key=="sources" and "boolean" or "string"
-        assert(type(value)=="table", path.."."..key.." must be a table")
+        assert(type(value)=="table", "usage."..key.." must be a table")
         for name, entry in pairs(value) do
           assert(type(name)=="string" and type(entry)==kind,
-            path.."."..key.." must map names to "..kind.." values")
+            "usage."..key.." must map names to "..kind.." values")
         end
       elseif key=="snapshots" then
-        list(value, path..".snapshots")
+        list(value, "usage.snapshots")
         for _, entry in ipairs(value) do
-          assert(type(entry)=="string", path..".snapshots must list strings")
+          assert(type(entry)=="string", "usage.snapshots must list strings")
         end
-      elseif key=="agy" or key=="claudeFile" or (host==settings and key=="device") then
-        assert(type(value)=="string", path.."."..key.." must be a string")
-      elseif host==settings then
-        assert(key=="peers", path.." has an unknown setting")
+      elseif key=="agy" or key=="claudeFile" or key=="device" then
+        assert(type(value)=="string", "usage."..key.." must be a string")
+      elseif key=="peers" then
+        list(value, "usage.peers")
+        local seen = {}
+        for i, name in ipairs(value) do
+          local path = "usage.peers["..i.."]"
+          assert(type(name)=="string" and name:find("%S") and not name:find("[%c:/]"),
+            path.." needs a host label from rex hosts")
+          assert(not seen[name], path.." repeats a host")
+          seen[name] = true
+        end
       else
-        assert(key=="name", path.." has an unknown peer setting")
+        error("usage has an unknown setting")
       end
-    end
-  end
-
-  local function validate()
-    check(settings, "usage")
-    if settings.peers==nil then return end
-    list(settings.peers, "usage.peers")
-    local seen = {}
-    for i, peer in ipairs(settings.peers) do
-      local path = "usage.peers["..i.."]"
-      local name = peer
-      if type(peer)=="table" then
-        check(peer, path)
-        name = peer.name
-      end
-      assert(type(name)=="string" and name:find("%S") and not name:find("[%c:/]"),
-        path.." needs a host label from rex hosts")
-      assert(not seen[name], path.." repeats a host")
-      seen[name] = true
     end
   end
 
@@ -68,11 +78,34 @@ if not rex.block_type then
     end
   end
 
+  local function open_remote(ctx)
+    -- Let the session host use its own settings. An unrelated action can also be named "usage".
+    local catalog = rex.call("block_creator.list")
+    for _, creator in ipairs(catalog and catalog.creators or {}) do
+      for _, entry in ipairs(creator.flavors or {}) do
+        if entry.flavor == flavor then
+          assert(rex.call("client.action", {
+            action = "usage", session_id = ctx.session_id, block_id = ctx.block_id,
+          }))
+          return
+        end
+      end
+    end
+    error("Install Usage on the Mac hosting this session or open it in a local tab.", 0)
+  end
+
   rex.action{
     name = "usage", title = "Show Agent Usage",
-    run = function(ctx)
-      assert(ctx.session_id and not ctx.server,
-        "Open Usage in a local Rex session and configure peers for other Macs.")
+    args = { read_quotas = "object?" },
+    run = function(ctx, args)
+      if args and args.read_quotas then
+        validate()
+        local result = rex.exec({"python3", "-c", collect, query(settings, args.read_quotas.refresh==true)},
+          {timeout=14, stderr=false, env={PATH=rex.exec.login_path()}})
+        return {rows=hostRows(result,true)}
+      end
+      assert(ctx.session_id, "Open a Rex session to show Usage.")
+      if ctx.server then return open_remote(ctx) end
       local view = rex.session.view{}
       local window = view and target(view, ctx.block_id)
       if not window then return end
@@ -93,7 +126,7 @@ if not rex.block_type then
         -- Concurrent clients can see the same empty tab. Closing changes its revision.
         idempotency_key = flavor .. window.window_id .. "/" .. view.revision,
         bounds = { (1-w)/2, (1-h)/2, w, h },
-        layout = { block = { flavor = flavor, options = settings } },
+        layout = { block = { flavor = flavor, options = {session=ctx.session_id, settings=settings} } },
       })
     end,
   }
@@ -109,7 +142,7 @@ from contextlib import contextmanager
 home = pathlib.Path.home()
 config = json.loads(sys.argv[1]) or {}
 now = int(time.time())
-deadline = time.monotonic()+12  # The peer's rex.exec.session allows 14 seconds.
+deadline = time.monotonic()+12  # A peer allows 14 seconds for collection.
 errors = (KeyError, IndexError, AttributeError, TypeError, ValueError, OverflowError,
           OSError, subprocess.SubprocessError, RecursionError)
 
@@ -1097,7 +1130,10 @@ def probe(name,binary,bundled_cli):
             details[0] = "Bundled CLI" if details[0]=="CLI" else "Bundled CLI · "+details[0]
         if not a["user"] and "Account unknown" not in details[0]:
             details.append("Account unknown")
-        if not a["plan"] and name!="agy":
+        if not a["plan"] and name=="agy" and config.get("agy"):
+            a["plan"] = config["agy"]
+            details.append("Plan set manually")
+        elif not a["plan"]:
             details.append("Plan unknown")
         a["note"] = " · ".join(details)
     return a
@@ -1185,49 +1221,27 @@ for filename in dict.fromkeys(config.get("snapshots",[])):
 print(json.dumps(dict(rows=rows)))
 ]=]
 
--- rex.exec runs on the caller. The session determines where the probe runs.
+if not rex.block_type then return register(..., collect) end
+
+-- Rex also passes arguments to actions without a schema. Check before calling.
 local peer = [=[
-import json, subprocess, sys
-cmd = ["rex","--autostart=false","-S",sys.argv[1]]
-def stop(reason):
-    print(json.dumps({"rows":[{"provider":"Host","warning":reason}]}))
-    sys.exit()
-def request(args, reason, **kwargs):
-    result = subprocess.run(cmd+args,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,**kwargs)
-    if result.returncode:
-        stop(reason)
-    return json.loads(result.stdout)
-sessions = request(["--timeout","4s","ls","--json"],"Offline")["sessions"]
-if not sessions:
-    stop("No session")
-run = request(["--timeout","16s","do","-s",sessions[0]["session_id"],"--json","--args","-","-e",
-    'return assert(rex.exec.session({"python3","-c",rex.args.source,rex.args.config},{timeout=14}))'],
-    "Unavailable",input=json.dumps(dict(source=sys.argv[2],config=sys.argv[3])).encode())
-if not run["ok"]:
-    stop("Timed out" if run.get("timed_out") else "Unavailable")
-try:
-    print(json.dumps(json.loads(run["output"])))
-except ValueError:
-    stop("Unavailable")
+local menu = assert(rex.call("client.keymap"))
+for _, action in ipairs(menu.actions or {}) do
+  local props = action.args and action.args.properties
+  local read = props and props.read_quotas
+  if action.name=="usage" and action.kind=="lua" and read and read.type=="object" then
+    local reply = rex.call("client.action", {action="usage", args={read_quotas={refresh=rex.args.refresh}}})
+    if reply and type(reply.result)=="table" then return reply.result end
+    return {rows={{provider="Host", warning="Unavailable"}}}
+  end
+end
+return {rows={{provider="Host", warning="Load Usage on this Mac"}}}
 ]=]
 
 local Usage = rex.block_type{ name = flavor, title = "Usage" }
 local bold = rex.tui.style{ bold = true }
 local dim = rex.tui.style{ dim = true }
 local plans = { promax = "Pro Max", pro = "Pro", plus = "Plus", max_20x = "Ultra", ultra = "Ultra" }
-
-local function read(job, onSlow)
-  if not job then return end
-  -- Batch nearby replies without waiting for a sleeping Mac.
-  local result,err=job:wait(onSlow and 0.4 or nil)
-  if err=="timeout" and onSlow then
-    onSlow()
-    result=job:wait()
-  end
-  if not (result and result.ok) then return end
-  local ok, data = pcall(rex.json.decode, result.stdout)
-  if ok and type(data) == "table" then return data end
-end
 
 local function groupName(name)
   if name=="" then return "Account" end
@@ -1279,18 +1293,19 @@ local function overview(rows)
   return lines, models, otherWindows
 end
 
+local function showAccount(row,first,space)
+  return math.min(row.start,math.max(first,row.finish-space+1))
+end
+
+local providerOrder = { Codex=1, Claude=2, agy=3, Host=5 }
+
 local function rebuild(self)
-  local previous = self.rows[self.selected]
-  local byId, rows, order = {}, {}, {}
+  local previous = self.followSelection and self.rows[self.selected]
+  local byId, rows = {}, {}
   for i, host in ipairs(self.hosts) do
-    if self.filter == 0 or self.filter == i then
-      local data = host.data and host.data.rows
-      if not data or not data[1] then
-        data = {{ provider = "Host", warning = host.pending and "Reading…" or data and "No supported sources"
-                  or i==1 and "Unavailable" or "Offline" }}
-      end
+    if host.rows and (self.filter == 0 or self.filter == i) then
       local seen = {}
-      for _, a in ipairs(data) do
+      for _, a in ipairs(host.rows) do
         local id = a.key
         if not id or id == "" then
           local localId = a.provider .. "/" .. (a.localId or a.user or "")
@@ -1299,7 +1314,6 @@ local function rebuild(self)
         end
         local r = byId[id]
         if not r then
-          if not order[a.provider] then order[a.provider] = #rows+1 end
           r = { id=id, provider=a.provider, user=a.user or "",
                 host=host.name, meters={}, groups={}, index={}, position=#rows+1 }
           r.alias = self.aliases[a.provider .. ":" .. r.user]
@@ -1308,14 +1322,11 @@ local function rebuild(self)
         elseif r.host~=host.name then
           r.host = "Shared"
         end
+        if host.preview then r.preview=true end
         if not r.observed or (a.observed or 0)>r.observed then
           r.source, r.warning, r.stale = host.name, a.warning, a.stale
           r.note, r.expires = a.note, a.expires
           r.plan = plans[a.plan] or a.plan or ""
-          if a.native and a.provider=="agy" and r.plan=="" and a.note then
-            r.plan = host.config.agy or ""
-            r.note = a.note .. (r.plan=="" and " · Plan unknown" or " · Plan set manually")
-          end
           r.extras, r.observed = a.extras or {}, a.observed or 0
         end
 
@@ -1336,7 +1347,9 @@ local function rebuild(self)
   end
   table.sort(rows,function(a,b)
     if a.provider == b.provider then return a.position < b.position end
-    return order[a.provider] < order[b.provider]
+    local left,right = providerOrder[a.provider] or 4, providerOrder[b.provider] or 4
+    if left~=right then return left<right end
+    return a.provider<b.provider
   end)
   local labels={}
   for _,r in ipairs(rows) do
@@ -1354,15 +1367,66 @@ local function rebuild(self)
   self.rows, self.selected = rows, 1
   if previous then
     for i,r in ipairs(rows) do
-      if r.id == previous.id then self.selected=i return end
+      if r.id == previous.id then
+        self.selected=i
+        if self.first>previous.start then
+          self.first=math.min(r.finish,r.start+self.first-previous.start)
+        elseif r.start~=previous.start or r.finish~=previous.finish then
+          self.reveal=true
+        end
+        return
+      end
     end
-    self.detail = false
   end
+  self.detail, self.first, self.followSelection = false, 1, false
 end
 
-local function refresh(self)
+local recent = {}
+local function restore(self)
+  local key=rex.json.encode(self.options)
+  if recent.key~=key then recent={key=key} end
+  self.reports=recent
+  local now=os.time()
+  for i,host in ipairs(self.hosts) do
+    local saved=recent[i]
+    if saved and saved.rows and now>=saved.checkedAt and now-saved.checkedAt<300 then
+      host.rows=saved.rows
+      host.preview=now-saved.checkedAt>=30
+    end
+  end
+  rebuild(self)
+end
+
+local beat = 0.5
+
+-- All hosts share one wait budget so a slow first host cannot hide later replies.
+local function receive(self,pending,deadline)
+  local changed=false
+  for i,host in pairs(pending) do
+    local result,err
+    if host.job then
+      -- wait(0) can time out even when the command has already exited.
+      local timeout = host.job:running() and math.max(0,deadline-os.clock()) or nil
+      result,err=host.job:wait(timeout)
+    end
+    if not self.loading then return end
+    if err~="timeout" then
+      host.rows=hostRows(result,i==1)
+      host.job,host.preview,pending[i]=nil,nil,nil
+      local saved=self.reports[i]
+      if not saved or saved.started<=self.loading.started then
+        local rows=host.rows[1].provider~="Host" and host.rows or nil
+        self.reports[i]={started=self.loading.started, checkedAt=os.time(), rows=rows}
+      end
+      changed=true
+    end
+  end
+  return changed
+end
+
+local function refresh(self,manual)
   if self.loading then return end
-  if (self.nextRead or 0)>os.time() then
+  if manual and (self.nextRead or 0)>os.time() then
     if self.waiting then return end
     local function tick()
       self.waiting=math.max(0,self.nextRead-os.time())
@@ -1372,34 +1436,33 @@ local function refresh(self)
     tick()
     return
   end
+  local pending={}
+  for i,host in ipairs(self.hosts) do
+    if manual or not host.rows or host.preview then pending[i]=host end
+  end
+  if not next(pending) then return end
   self.notice=nil
-  self.loading = true
+  self.followSelection=manual
+  self.loading = {started=os.clock(), dots=0}
   local function fetch()
     if not self.loading then return end
-    local opts = { timeout=22, stderr=false, env={ PATH=rex.exec.login_path() } }
-    for i,host in ipairs(self.hosts) do
-      local c=host.config
-      local config = rex.json.encode{sources=c.sources,snapshots=c.snapshots,claudeFile=c.claudeFile,
-                                     refresh=self.nextRead~=nil}
-      local cmd = i==1 and {"python3","-c",collect,config} or {"python3","-c",peer,host.name,collect,config}
-      host.pending = true
+    local opts = { timeout=18, stderr=false, env={ PATH=rex.exec.login_path() } }
+    for i,host in pairs(pending) do
+      if not self.loading then return end
+      local cmd = i==1 and {"python3","-c",collect,query(self.options.settings,manual)}
+        or {"rex","--autostart=false","-S",host.name,"--timeout","16s","do","--json","-e",peer,"refresh="..tostring(manual)}
       host.job = rex.exec.start(cmd,opts)
     end
     local before=self.rows[self.selected]
-    local function showPartial()
-      if self.loading then
-        rebuild(self)
-        self:redraw()
-      end
-    end
-    for i,host in ipairs(self.hosts) do
-      local data=read(host.job,i>1 and showPartial)
+    while true do
+      local changed=receive(self,pending,os.clock()+beat)
       if not self.loading then return end
-      host.data,host.pending,host.job=data,false,nil
+      if changed then rebuild(self) end
+      if not next(pending) then break end
+      self:redraw()
     end
-    rebuild(self)
     local after=self.rows[self.selected]
-    if before and after and before.id==after.id and #after.meters>0 and
+    if manual and before and after and before.id==after.id and #after.meters>0 and
         #before.meters==#after.meters and after.observed<=before.observed then
       self.notice="No newer reading for this account"
       for _,m in ipairs(after.meters) do
@@ -1426,31 +1489,35 @@ function Usage:close()
 end
 
 function Usage:create()
-  local o = self.options
+  local o = self.options.settings
   self.aliases = o.aliases or {}
-  local panelHost = {name=o.device or "Local",config=o}
+  local panelHost = {name=o.device or "Local"}
   local peerNames = {}
   self.hosts = {panelHost}
-  for _,host in ipairs(o.peers or {}) do
-    if type(host)=="string" then host={name=host} end
-    peerNames[host.name] = true
-    table.insert(self.hosts,{name=host.name,config=host})
+  for _,name in ipairs(o.peers or {}) do
+    peerNames[name] = true
+    table.insert(self.hosts,{name=name})
   end
   while peerNames[panelHost.name] do panelHost.name = "Local · "..panelHost.name end
-  self.lines, self.rows, self.filter, self.selected, self.offset = {},{},0,1,0
+  self.rows, self.filter, self.selected, self.offset = {},0,1,0
+  restore(self)
   self:every(30,function() self:redraw() end)
-  refresh(self)
+  refresh(self,false)
 end
 
 local function choose(self,i)
   if self.detail or self.filter==i then return end
   self.filter, self.first, self.notice = i,1,nil
-  if self.rows[1] then rebuild(self) end
+  self.followSelection,self.reveal=true,true
+  rebuild(self)
 end
 
 local function inspect(self,i)
   self.notice=nil
-  if self.rows[i] then self.selected,self.detail,self.offset=i,true,0 end
+  if self.rows[i] then
+    self.followSelection=true
+    self.selected,self.detail,self.offset=i,true,0
+  end
 end
 
 local function move(self,step,scroll)
@@ -1460,6 +1527,7 @@ local function move(self,step,scroll)
   end
   local row=self.rows[self.selected]
   if not row or not self.space then return end
+  self.followSelection=true
   self.notice=nil
   local first,space=self.first,self.space
   if scroll or step<0 and row.start<first or step>0 and row.finish>=first+space then
@@ -1479,7 +1547,7 @@ local function move(self,step,scroll)
   row=self.rows[self.selected]
   if self.selected==1 and step>0 then self.first=1
   elseif self.selected==#self.rows and step<0 then self.first=math.max(1,#self.lines-space+1)
-  elseif step>0 then self.first=math.max(first,math.min(row.start,row.finish-space+1))
+  elseif step>0 then self.first=showAccount(row,first,space)
   else self.first=math.min(first,math.max(row.start,row.finish-space+1)) end
 end
 
@@ -1493,7 +1561,7 @@ local function press(self,key)
     if not self.detail then inspect(self,self.selected) end
   elseif key=="q" or (key=="esc" and not self.detail) then self:close()
   elseif key=="left" or key=="esc" then self.detail=false
-  elseif key=="r" then refresh(self) end
+  elseif key=="r" then refresh(self,true) end
 end
 
 function Usage:key(e)
@@ -1575,7 +1643,18 @@ function Usage:draw(s)
   if row and (row.stale or row.expires and row.expires>0 and row.expires<=os.time()) then
     warning=warning and "Last known · "..warning or "Last known"
   end
-  local footer=row and (warning or self.notice)
+  local dots
+  local loading=self.loading
+  if loading then
+    -- Rex can coalesce redraws. Advance at most one step per visible frame.
+    local frame=math.floor((os.clock()-loading.started)/beat)
+    if loading.frame~=frame then
+      loading.frame=frame
+      loading.dots=loading.dots%3+1
+    end
+    dots=string.rep(".",loading.dots)
+  end
+  local footer=row and (warning or self.notice or row.preview and "Previous reading")
   local divider=string.rep("─",w)
   put(0,5,divider,dim)
   local space=h-10
@@ -1721,8 +1800,11 @@ function Usage:draw(s)
       right(edge,4,small and "Week" or "Week left",dim)
     end
     if not narrow then right(w-1,4,"Updated",dim) end
-    local first=math.min(self.first or 1,math.max(1,#lines-space+1))
-    if row and row.start>=first+space then first=row.start-space+1 end
+    local first=math.min(self.first,math.max(1,#lines-space+1))
+    if row and (self.reveal or self.space~=space or row.start>=first+space) then
+      first=showAccount(row,first,space)
+    end
+    self.reveal=false
     if row and row.finish<first then first=row.finish end
     if row and not lines[first] then first=first+1 end
     self.first,self.space=first,space
@@ -1748,7 +1830,11 @@ function Usage:draw(s)
           end
           put(quotaX,y,clip(title or "—",edge-quotaX),dim)
         else
-          if l.title~="" and modelWidth>0 then put(quotaX,y,clip(l.title,modelWidth)) end
+          if l.title~="" and modelWidth>0 then
+            local title=l.title
+            if width(title)>modelWidth then title=title:gsub(" %+ ","+") end
+            put(quotaX,y,clip(title,modelWidth,"…"))
+          end
           if l.other then
             meter(edge,y,l.other,clip(l.other.window,small and 10 or 12))
           else
@@ -1763,7 +1849,7 @@ function Usage:draw(s)
         put(0,y,divider,dim)
       end
     end
-    if not row then put(1,6,"Reading quotas…",dim) end
+    if not row and dots then put(1,6,"Reading quotas"..dots,dim) end
     if row then
       if #row.groups==0 and row.warning==footer then footer=nil end
       local nextLimit
@@ -1803,7 +1889,7 @@ function Usage:draw(s)
     hint("→",small and "View" or "Details","right")
   end
   local refresh=small and "All" or "Refresh all"
-  local status=self.loading and row and (small and "…" or "Refreshing…") or self.waiting and self.waiting.."s"
+  local status=dots and row and (small and dots or "Checking"..dots) or self.waiting and self.waiting.."s"
   hint("R",status or refresh,"r",width(refresh))
   hint("Q",small and "Quit" or "Close","q")
 end

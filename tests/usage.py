@@ -185,12 +185,6 @@ elif name=="openusage":
         emit(s.get("help","Print the usage OpenUsage last fetched, as openusage.limits.v2 JSON"))
     assert not args
     emit(s["data"],s.get("exit",0))
-elif name=="rex":
-    if s.get("offline"):
-        sys.exit(1)
-    if "ls" in args:
-        emit({"sessions":s["sessions"]})
-    emit(s["run"],s.get("exit",0))
 '''
 
 def fixture(name, email=EMAIL, used=19):
@@ -440,6 +434,9 @@ class Usage(unittest.TestCase):
         self.assertEqual((a["user"],a["plan"],a["key"]),("sam••42@example.test","",""))
         self.assertEqual([m["left"] for m in a["meters"]],[0,55,15])
         self.assertEqual([m["reset"] for m in a["meters"][1:]],[0,0])
+        labeled, = self.collect(agy="Ultra")
+        self.assertEqual(labeled["plan"],"Ultra")
+        self.assertIn("Plan set manually",labeled["note"])
         self.install("agy",dict(state,status=1,login="private-error "+OTHER))
         unknown, = self.collect()
         self.assertFalse(unknown["user"] or unknown["key"])
@@ -855,17 +852,6 @@ class Usage(unittest.TestCase):
         self.assertEqual(h["extras"],[])
         self.assertEqual((self.home/"calls").read_text(),"")
 
-    def test_peer(self):
-        for state,expected in [({"offline":True},"Offline"),({"sessions":[]},"No session"),
-             ({"sessions":[{"session_id":"one"}],"run":{},"exit":1},"Unavailable"),
-             ({"sessions":[{"session_id":"one"}],"run":{"ok":True,"output":"bad"}},"Unavailable"),
-             ({"sessions":[{"session_id":"one"}],"run":{"ok":False,"timed_out":True}},"Timed out"),
-             ({"sessions":[{"session_id":"one"}],"run":{"ok":False}},"Unavailable")]:
-            self.install("rex",state)
-            raw = subprocess.check_output([sys.executable,"-I","-c",PEER,"fake",COLLECT,"{}"],
-                                          cwd=self.home,env=self.env,timeout=3)
-            self.assertEqual(json.loads(raw)["rows"][0]["warning"],expected)
-
     def check_config(self, layout, script):
         init = layout/"init.lua"
         init.write_text(script)
@@ -875,6 +861,68 @@ class Usage(unittest.TestCase):
         self.assertEqual(result["diagnostics"],[])
         check.check_returncode()
         return result
+
+    @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex config checks run separately")
+    def test_peer_without_a_session(self):
+        self.check_config(self.home,"local function read()\n"+PEER+'''
+end
+local menu={}
+local action={name="usage",kind="lua"}
+local calls=0
+rex.args={refresh=true}
+rex.call=function(method,args)
+  if method=="client.keymap" then return menu end
+  assert(method=="client.action" and args.action=="usage" and not args.session_id)
+  assert(args.args.read_quotas.refresh)
+  calls=calls+1
+  return {result={rows={{provider="Claude"}}}}
+end
+assert(read().rows[1].warning=="Load Usage on this Mac")
+menu.actions={action}
+assert(read().rows[1].warning=="Load Usage on this Mac")
+action.args={properties={read_quotas={type="boolean"}}}
+assert(read().rows[1].warning=="Load Usage on this Mac")
+action.args.properties.read_quotas.type="object"
+assert(read().rows[1].provider=="Claude" and calls==1)
+''')
+
+    @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex config checks run separately")
+    def test_remote_session(self):
+        shutil.copyfile(ROOT/"usage.lua",self.home/"usage.lua")
+        self.check_config(self.home,'''
+local run,request
+rex.action=function(action) run=action.run end
+local usage=require("usage")
+usage.snapshots={"~/local.json"}
+usage.sources={auto=false}
+usage.peers={"Studio"}
+local ctx={server="Studio",session_id="session:remote",block_id="block:target"}
+local entry={flavor="other.usage"}
+rex.call=function(method,args)
+  if method=="block_creator.list" then return {creators={{flavors={entry}}}} end
+  assert(method=="client.action")
+  request=args
+  return {}
+end
+local ok,err=pcall(run,ctx)
+assert(not ok and err:find("Install Usage") and not request)
+entry.flavor="org.entwining.usage"
+run(ctx)
+assert(request.action=="usage" and request.session_id==ctx.session_id and request.block_id==ctx.block_id)
+for key in pairs(request) do
+  assert(key=="action" or key=="session_id" or key=="block_id")
+end
+local reads=0
+rex.exec=setmetatable({login_path=function() return "/bin" end},{__call=function(_,cmd,opts)
+  reads=reads+1
+  local query=rex.json.decode(cmd[4])
+  assert(query.refresh and query.sources.auto==false and not query.sources.go and not query.peers)
+  assert(query.snapshots[1]=="~/local.json")
+  return {ok=true,stdout='{"rows":[{"provider":"Codex"}]}'}
+end})
+local result=run({},{read_quotas={refresh=true,sources={auto=true,go=true},snapshots={"~/other.json"}}})
+assert(reads==1 and result.rows[1].provider=="Codex")
+''')
 
     @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex config checks run separately")
     def test_host_settings(self):
@@ -898,11 +946,11 @@ local function invalid(key,value)
   assert(not ok and err:find("usage."..key,1,true) and not err:find("private"),tostring(err))
   usage[key]=nil
 end
-invalid("peers",{"Studio",{name="Studio"}})
-invalid("peers",{{name=" "}})
+invalid("peers",{"Studio","Studio"})
+invalid("peers",{" "})
+invalid("peers",{"ssh://Studio"})
 invalid("peers",{"Mac Mini",false})
-invalid("peers",{{name="Studio",soruces={"codex"}}})
-invalid("peers",{{name="Studio",sources={"auto",go=true}}})
+invalid("peers",{{name="Studio",sources={auto=false}}})
 invalid("peers",{[2]="Studio"})
 invalid("sources",{"codex"})
 invalid("aliases",{Claude=true})
@@ -911,7 +959,7 @@ usage.sources={go=true,codex=false}
 usage.snapshots={"~/local.json"}
 usage.device="Studio"
 usage.agy="Ultra"
-usage.peers={"Mac Mini",{name="Studio",sources={auto=false,claude=true}}}
+usage.peers={"Mac Mini","Studio"}
 run(ctx)
 local panel={on={},options=options,every=function() end,after=function() end}
 function panel:redraw()
@@ -920,24 +968,34 @@ end
 rex.block_type=function() return panel end
 rex.tui={style=function() return function(text) return text end end}
 rex.after=function(_,fn) fn() end
-local commands={}
+local now=os.time()
+os.time=function() return now end
+local commands,starts,slowFirst={},0,false
 rex.exec={login_path=function() return "" end,start=function(cmd)
-  table.insert(commands,cmd)
-  local i=(#commands-1)%3+1
+  local host=cmd[1]=="python3" and "local" or cmd[4]
+  commands[host]=cmd
+  starts=starts+1
+  local i=host=="local" and 1 or host=="Mac Mini" and 2 or 3
   local row={provider="Claude",key=i==2 and "personal" or "work",user="same",observed=i,
     meters={{group="",window="Week",left=i*10,observed=i,reset=0}}}
   if i==1 then
     table.insert(row.meters,{group="Fable",window="Week",left=60,observed=i,reset=0})
+  elseif i==2 then
+    table.insert(row.meters,{group="Sonnet",window="Week",left=40,observed=i,reset=0})
   end
-  return {wait=function() return {ok=true,stdout=rex.json.encode({rows={row}})} end}
+  local slow=slowFirst and i==1
+  return {running=function() return slow end,wait=function(_,timeout)
+    if slow and timeout then slow=false return nil,"timeout" end
+    return {ok=true,stdout=rex.json.encode({rows={row}})}
+  end}
 end}
 require("panel")
 panel:create()
-assert(#commands==3 and commands[2][4]=="Mac Mini" and commands[3][4]=="Studio")
-local a,b,c=rex.json.decode(commands[1][4]),rex.json.decode(commands[2][6]),rex.json.decode(commands[3][6])
-assert(a.agy==nil and a.sources.go and a.sources.codex==false and a.snapshots[1]=="~/local.json")
-assert(b.sources==nil and b.snapshots==nil)
-assert(c.sources.auto==false and c.sources.claude and c.sources.go==nil and c.snapshots==nil)
+assert(starts==3 and commands.Studio and commands["Mac Mini"])
+local a=rex.json.decode(commands["local"][4])
+assert(a.agy=="Ultra" and a.sources.go and a.sources.codex==false and a.snapshots[1]=="~/local.json")
+local mini=commands["Mac Mini"]
+assert(mini[1]=="rex" and mini[#mini]=="refresh=false")
 local work,personal=panel.rows[1],panel.rows[2]
 assert(#panel.rows==2 and work.host=="Shared" and personal.host=="Mac Mini")
 assert(work.meters[1].left==30 and work.meters[2].left==60)
@@ -954,7 +1012,8 @@ panel:key{key="tab"}
 assert(#panel.rows==1 and panel.rows[1].meters[1].left==10)
 panel.nextRead=0
 panel:key{key="r"}
-assert(#commands==6 and #panel.rows==1)
+assert(starts==6 and #panel.rows==1)
+assert(commands.Studio[#commands.Studio]=="refresh=true")
 panel:key{key="tab"}
 panel:key{key="r"}
 assert(position("All hosts")==hosts and position("Q")==quit)
@@ -962,12 +1021,11 @@ local meters={}
 for _,name in ipairs({"Premium","Standard","Flash"}) do
   table.insert(meters,{group=name,window="Week",left=80,observed=1,reset=0})
 end
-panel.hosts[1].data.rows={
-  {provider="agy",native=true,note="CLI",user="id",meters=meters},
+panel.hosts[1].rows={
+  {provider="agy",note="CLI",user="id",meters=meters},
   {provider="Cursor",note="Magpie",meters={{group="",window="Month",left=50,observed=1,reset=0}}}
 }
 for i=1,3 do panel:key{key="tab"} end
-assert(panel.rows[1].plan=="Ultra" and panel.rows[1].note:find("manually"))
 position("Remaining",12)
 panel:key{key="down"}
 position("Flash",12)
@@ -987,6 +1045,127 @@ panel.on.mouse(panel,{kind="wheel",dy=-1})
 assert(panel.selected==1)
 panel:key{key="up"}
 assert(panel.selected==#panel.rows)
+local function accounts(id,last)
+  return {
+    {provider="Codex",key=id,meters={meters[1]}},
+    {provider="Claude",key="shared",meters={meters[1],meters[2]}},
+    {provider="agy",user=id,meters={meters[1],last}},
+  }
+end
+panel.hosts[1].rows=accounts("one",meters[2])
+panel.hosts[2].rows=accounts("two",{group="Claude and GPT Models",window="Week",left=47,observed=1,reset=0})
+panel.hosts[3]=nil
+panel:key{key="tab"}
+position("Premium")
+panel:key{key="up"}
+panel:key{key="tab"}
+assert(panel.rows[panel.selected].user=="two")
+position("Claude+GPT")
+panel:key{key="tab"}
+assert(panel.rows[panel.selected].id=="one")
+local fetch
+rex.after=function(_,fn) fetch=fn end
+panel.nextRead=nil
+now=now+29
+panel:create()
+assert(#panel.rows==2 and not fetch)
+now=now+1
+panel:create()
+position("Previous reading")
+panel:close()
+fetch()
+assert(starts==6)
+now=now+270
+panel:create()
+assert(not panel.rows[1])
+fetch()
+options.session="different"
+panel:create()
+assert(not panel.rows[1])
+local partial=false
+function panel:redraw()
+  if not self.loading then return end
+  partial=true
+  assert(self.rows[self.selected].host=="Mac Mini")
+  assert(position("Q",13)==quit)
+  self:key{key="right"}
+end
+slowFirst=true
+fetch()
+assert(partial and panel.detail and panel.rows[panel.selected].id=="personal")
+panel:key{key="left"}
+position("Sonnet",13)
+''')
+
+    @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex config checks run separately")
+    def test_panel_arrivals(self):
+        for name in ("codex","claude","agy"):
+            client=fixture(name)
+            if name=="agy":
+                groups=client["usage"]["command"]["data"]["groups"]
+                for label in ("Premium","Flash"):
+                    groups.append(dict(name=label,buckets=groups[0]["buckets"]))
+            self.install(name,client)
+        codex,claude,agy = self.collect()
+        self.install("codex",fixture("codex",OTHER,used=60))
+        self.install("claude",fixture("claude",OTHER))
+        other,work,_ = self.collect()
+        replies = {"Local":[codex], "Mini":[claude], "Studio":[other,work], "Air":[agy]}
+        shutil.copyfile(ROOT/"usage.lua",self.home/"usage.lua")
+        self.check_config(self.home,"local rows=rex.json.decode([==["+json.dumps(replies)+"]==])\n"+'''
+local panel={on={},options={settings={peers={"Mini","Studio","Air"}}},every=function() end}
+rex.block_type=function() return panel end
+rex.tui={style=function() return function(text) return text end end}
+rex.after=function(_,fn) fn() end
+local ready={Air=1,Studio=2,Mini=3,Local=4}
+local frame=1
+rex.exec={login_path=function() return "" end,start=function(cmd)
+  local host=cmd[1]=="python3" and "Local" or cmd[4]
+  local function pending() return frame<ready[host] end
+  return {running=pending,wait=function()
+    if pending() then return nil,"timeout" end
+    return {ok=true,stdout=rex.json.encode({rows=rows[host]})}
+  end}
+end}
+require("usage")
+local function checkFrame(width,height)
+  local agent,quota,selected,quit
+  panel:draw{width=width,height=height,print=function(_,x,y,text)
+    if text=="Agent" then agent=y end
+    if text=="40%" then quota=y end
+    if text==string.rep(" ",width-4) then selected=y end
+    if text=="Q" then quit=y end
+  end}
+  assert(agent==4 and quit==height-1)
+  if frame>=ready.Studio then
+    assert(quota==(frame>=ready.Local and 7 or 6),"Studio Codex moved at frame "..frame)
+    assert(selected==quota,"Start at the top, then follow the inspected account")
+  end
+end
+function panel:redraw()
+  for _,size in ipairs({{84,19},{64,14},{38,12}}) do checkFrame(size[1],size[2]) end
+  if frame==ready.Studio then
+    panel:key{key="right"}
+    panel:key{key="left"}
+  end
+  frame=frame+1
+end
+panel:create()
+assert(frame>ready.Local)
+function panel:redraw() end
+local function bottom()
+  local flash
+  panel:draw{width=84,height=12,print=function(_,x,y,text)
+    if text=="Flash" then flash=y end
+  end}
+  assert(flash==7,"Lost the last model after scrolling")
+end
+panel:key{key="up"}
+panel:key{key="up"}
+bottom()
+panel.nextRead=0
+panel:key{key="r"}
+bottom()
 ''')
 
     @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex layout checks run separately")

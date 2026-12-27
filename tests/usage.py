@@ -1097,6 +1097,53 @@ panel:key{key="left"}
 position("Sonnet",13)
 ''')
 
+    @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex config checks run separately")
+    def test_panel_arrivals(self):
+        for name in ("codex","claude","agy"):
+            self.install(name,fixture(name))
+        codex,claude,agy = self.collect()
+        self.install("codex",fixture("codex",OTHER,used=60))
+        self.install("claude",fixture("claude",OTHER))
+        other,work,_ = self.collect()
+        replies = {"Local":[codex], "Mini":[claude,agy], "Studio":[other,work], "Air":[]}
+        shutil.copyfile(ROOT/"usage.lua",self.home/"usage.lua")
+        self.check_config(self.home,"local rows=rex.json.decode([==["+json.dumps(replies)+"]==])\n"+'''
+local panel={on={},options={settings={peers={"Mini","Studio","Air"}}},every=function() end}
+rex.block_type=function() return panel end
+rex.tui={style=function() return function(text) return text end end}
+rex.after=function(_,fn) fn() end
+local ready={Air=1,Studio=2,Mini=3,Local=4}
+local frame=1
+rex.exec={login_path=function() return "" end,start=function(cmd)
+  local host=cmd[1]=="python3" and "Local" or cmd[4]
+  local function pending() return frame<ready[host] end
+  return {running=pending,wait=function()
+    if pending() then return nil,"timeout" end
+    return {ok=true,stdout=rex.json.encode({rows=rows[host]})}
+  end}
+end}
+require("usage")
+local function checkFrame(width,height)
+  local agent,quota,selected,quit
+  panel:draw{width=width,height=height,print=function(_,x,y,text)
+    if text=="Agent" then agent=y end
+    if text=="40%" then quota=y end
+    if text==string.rep(" ",width-4) then selected=y end
+    if text=="Q" then quit=y end
+  end}
+  assert(agent==4 and quit==height-1)
+  if frame>=ready.Studio then
+    assert(quota==(frame>=ready.Local and 7 or 6) and selected==quota,"Studio Codex lost its place at frame "..frame)
+  end
+end
+function panel:redraw()
+  for _,size in ipairs({{84,19},{64,14},{38,12}}) do checkFrame(size[1],size[2]) end
+  frame=frame+1
+end
+panel:create()
+assert(frame>ready.Local)
+''')
+
     @unittest.skipIf(os.environ.get("USAGE_OFFLINE_ONLY"),"Rex layout checks run separately")
     def test_layouts(self):
         for subdir,module in (("rex-plugins","rex-plugins.usage"),("","usage")):

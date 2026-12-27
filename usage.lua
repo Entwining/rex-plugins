@@ -1297,9 +1297,15 @@ local function showAccount(row,first,space)
   return math.min(row.start,math.max(first,row.finish-space+1))
 end
 
+local providerOrder = { Codex=1, Claude=2, agy=3, Host=5 }
+
 local function rebuild(self)
   local previous = self.rows[self.selected]
-  local byId, rows, order = {}, {}, {}
+  -- Do not scroll past the first accounts to follow an early host error.
+  if self.loading and not self.detail and self.selected==1 and previous and previous.provider=="Host" then
+    previous=nil
+  end
+  local byId, rows = {}, {}
   for i, host in ipairs(self.hosts) do
     if host.rows and (self.filter == 0 or self.filter == i) then
       local seen = {}
@@ -1312,7 +1318,6 @@ local function rebuild(self)
         end
         local r = byId[id]
         if not r then
-          if not order[a.provider] then order[a.provider] = #rows+1 end
           r = { id=id, provider=a.provider, user=a.user or "",
                 host=host.name, meters={}, groups={}, index={}, position=#rows+1 }
           r.alias = self.aliases[a.provider .. ":" .. r.user]
@@ -1346,7 +1351,9 @@ local function rebuild(self)
   end
   table.sort(rows,function(a,b)
     if a.provider == b.provider then return a.position < b.position end
-    return order[a.provider] < order[b.provider]
+    local left,right = providerOrder[a.provider] or 4, providerOrder[b.provider] or 4
+    if left~=right then return left<right end
+    return a.provider<b.provider
   end)
   local labels={}
   for _,r in ipairs(rows) do

@@ -164,13 +164,18 @@ local function setting(key)
   return (rex.exec({ "defaults", "read", "com.superlogical.rex", "Workspace." .. key }).stdout:gsub("%s+$", ""))
 end
 
+-- The transfer endpoint used by rex cp has no view or terminal process.
+local function is_transfer(block)
+  return block.flavor == "com.superlogical.fs.fs"
+end
+
 -- The live detached blocks, such as agents' workers, that would be all the
 -- session has left after `target` closes, or nil if tabs remain.
 local function left_behind(target, block_ids)
   local detached, tabs_remain = {}, false
   for _, block in ipairs(assert(rex.call("session.list_blocks", { session_id = target.session_id })).blocks) do
     if not block.window_id then
-      detached[#detached + 1] = block.block_id
+      if not is_transfer(block) then detached[#detached + 1] = block.block_id end
     elseif block.window_id == target.window_id then
       assert(block_ids[block.block_id], "a pane joined the tab while asking")
     elseif block.block_id ~= target.block_id then
@@ -256,8 +261,14 @@ rex.action{
       rex.client.queue("client.close")
       return
     end
-    confirm("Pane", "client.close", "block.close",
-      { session_id = ctx.session_id, block_id = ctx.block_id }, { ctx.block_id })
+    local target = { session_id = ctx.session_id, block_id = ctx.block_id }
+    local blocks = assert(rex.call("session.list_blocks", { session_id = ctx.session_id })).blocks
+    for _, block in ipairs(blocks) do
+      if block.block_id == ctx.block_id then
+        confirm("Pane", "client.close", "block.close", target, is_transfer(block) and {} or { ctx.block_id })
+        return
+      end
+    end
   end),
 }
 
@@ -278,7 +289,7 @@ rex.action{
     local block_ids = {}
     for _, block in ipairs(blocks) do
       if block.window_id == window_id then
-        block_ids[#block_ids + 1] = block.block_id
+        if not is_transfer(block) then block_ids[#block_ids + 1] = block.block_id end
         block_ids[block.block_id] = true
       end
     end

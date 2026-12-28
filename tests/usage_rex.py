@@ -99,6 +99,30 @@ class RexUsage(unittest.TestCase):
         self.key("d")
         self.assertNotIn("Studio",self.screen())
 
+    def test_size_follows_the_tab(self):
+        self.rex,_,self.wait_for = self.server(self.home/"panel","")
+        self.data.write_text("[]")
+
+        def bounds(columns, rows, *splits, zoom=False):
+            created = json.loads(self.rex("new","Size","--json","--shell=none","--","/bin/sleep","120"))
+            self.session = created["session_id"]
+            pane, = created["initial_windows"][0]["block_ids"]
+            for side in splits:
+                self.rex("split","-s",self.session,"-b",pane,"--split="+side,"--focus=false","--","/bin/sleep","120")
+            if zoom:
+                self.rex("zoom","-s",self.session,pane,"--on")
+            self.rex("block","call","-s",self.session,"-b",pane,"resize",json.dumps(dict(columns=columns,rows=rows)))
+            self.show()
+            view = json.loads(self.rex("api","call","-s",self.session,"session.view"))
+            return [round(value,3) for value in view["windows"][0]["layers"][-1]["bounds"]]
+
+        whole = bounds(220,56)
+        self.assertEqual(whole,[.3,.312,.4,.375])
+        self.assertEqual(bounds(110,56,"right"),whole)
+        self.assertEqual(bounds(220,28,"below"),whole)
+        self.assertEqual(bounds(55,28,"right","below","right"),whole)
+        self.assertEqual(bounds(220,56,"right",zoom=True),whole)
+
     def test_simultaneous_saves(self):
         config = ""
         for name in ("Desk","Studio"):

@@ -64,10 +64,17 @@ local function register(module, collect)
       if not block_id and window.window_id == view.active_window_id then return window end
       for _, layer in ipairs(window.layers) do
         for _, block in ipairs(layer.blocks) do
-          if block.block_id == block_id then return window end
+          if block.block_id == block_id then return window, layer.layout end
         end
       end
     end
+  end
+
+  local function rect(node, block_id)
+    if node.split then
+      return rect(node.split.before, block_id) or rect(node.split.after, block_id)
+    end
+    return node.block_id == block_id and node.rect or nil
   end
 
   local function open_remote(ctx)
@@ -100,7 +107,8 @@ local function register(module, collect)
       assert(ctx.session_id, "Open a Rex session to show Agent Usage.")
       if ctx.server then return open_remote(ctx) end
       local view = rex.session.view{}
-      local window = view and target(view, ctx.block_id)
+      if not view then return end
+      local window, layout = target(view, ctx.block_id)
       if not window then return end
       for _, layer in ipairs(window.layers) do
         for _, block in ipairs(layer.blocks) do
@@ -118,8 +126,11 @@ local function register(module, collect)
         options.instance = server.instance_id
       end
       local size = ctx.block_id and rex.block.call("com.superlogical.terminal", "size", { block_id = ctx.block_id })
-      local w = math.min(0.96, 88 / (size and size.columns or 120))
-      local h = math.min(0.96, 21 / (size and size.rows or 32))
+      -- Bounds are fractions of the tab. A pane covers only its share, except while zoomed.
+      local zoomed = ctx.block_id == window.zoomed_block_id or ctx.block_id == window.tiled_zoomed_block_id
+      local share = size and not zoomed and rect(layout, ctx.block_id) or {0, 0, 1, 1}
+      local w = math.min(0.96, 88 * share[3] / (size and size.columns or 120))
+      local h = math.min(0.96, 21 * share[4] / (size and size.rows or 32))
       assert(rex.session.new_layer{
         window_id = window.window_id, focus = true,
         -- Concurrent clients can see the same empty tab. Closing changes its revision.

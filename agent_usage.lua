@@ -435,22 +435,36 @@ def claude_file(path):
         a["warning"] = "No readings"
     return a
 
+agy_env = dict(os.environ,AGY_CLI_DISABLE_AUTO_UPDATE="true")
+
 def agy_login(binary):
-    result = run([binary,"login","--status"],2,env=dict(os.environ,AGY_CLI_DISABLE_AUTO_UPDATE="true"))
+    result = run([binary,"login","--status"],2,env=agy_env)
     if re.search(r"(?i)\b(not (signed|logged) in|signed out|logged out)\b",result.stdout):
         return account("agy",warning="Signed out")
     match = re.search(r"[\w.+%-]+@[\w.-]+\w",result.stdout)
     return account("agy",match[0] if match and not result.returncode else "")
 
+# Only the status line reports the plan, so open the interface in an empty folder
+# until its status line command receives one.
+def agy_plan(a,binary):
+    line = dict(type="command",command="grep plan_tier >> status && kill $PPID")
+    # On macOS, pty.spawn in Python 3.9 hangs at the end of output unless the reader exits.
+    terminal = "import os,pty,sys; pty.spawn(sys.argv[1:],lambda fd: os.read(fd,65536) or sys.exit())"
+    with tempfile.TemporaryDirectory() as folder:
+        run([sys.executable,"-c",terminal,binary,"--settings",json.dumps({"statusLine":line})],
+            cwd=folder,env=agy_env)
+        status = pathlib.Path(folder,"status").read_text().splitlines()[0]
+    a["plan"] = label(json.loads(status)["plan_tier"]).removeprefix("Google AI ")
+
 def agy(a,binary):
-    result = json.loads(run([binary,"usage","--json"],check=True,
-                            env=dict(os.environ,AGY_CLI_DISABLE_AUTO_UPDATE="true")).stdout)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        if a["localId"]:
+            pool.submit(agy_plan,a,binary)  # A failure leaves the plan blank.
+        result = json.loads(run([binary,"usage","--json"],check=True,env=agy_env).stdout)
     command = result["command"]
     if result["status"]!="SUCCESS" or command["name"]!="usage":
         raise ValueError()
-    data = command["data"]
-    a["plan"] = label(data.get("plan_tier"))
-    for group in data["groups"]:
+    for group in command["data"]["groups"]:
         if not isinstance(group,dict):
             continue
         for w in group.get("buckets") or []:

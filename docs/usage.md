@@ -48,7 +48,7 @@ Usage looks for installed commands and checks supported app bundles. **Desktop Â
 
 - Codex reports its account and rate limits through `codex app-server`. After switching workspaces with the same email, check **Updated**. Codex may report the same user and workspace name until the next rate limit check.
 - Claude Code 2.1.328 and later in the 2.1 series can supply a [structured report for the built-in `/usage` command](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusagereport). Usage checks the CLI version and subscription login first. A status line is optional.
-- Antigravity reports its login through `agy login --status` and [model quotas through `agy usage --json`](https://antigravity.google/docs/cli/commands/usage/). The plan stays blank if the CLI omits it.
+- Antigravity reports its login through `agy login --status` and [model quotas through `agy usage --json`](https://antigravity.google/docs/cli/commands/usage/). Only its [status line data](https://antigravity.google/docs/cli/statusline/) names the plan, so Usage also opens `agy` out of sight for a few seconds. It sends no prompt and leaves your settings and conversations alone. The plan stays blank if the CLI omits it.
 - GitHub Copilot needs a `copilot` CLI that reports the active account and quota meters. The short GH label distinguishes logins without showing the full username.
 - Grok and Grok Build need a running agent service and a plan report from `grok usage --json`. If the command only reports session tokens, the panel shows **Unsupported CLI**.
 - Muse Code reports allowances through `muse usage --json`. MiniMax reports plan windows through `mmx quota show --output json`. A cash balance alone does not tell you how much of a MiniMax plan remains.

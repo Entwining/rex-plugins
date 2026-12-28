@@ -39,7 +39,7 @@ SEEN = 1767225600
 RESET = "2099-01-01T00:00:00Z"
 
 FAKE = r'''
-import json, os, pathlib, sys, time
+import json, os, pathlib, signal, subprocess, sys, time
 home = pathlib.Path.home()
 name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -89,6 +89,17 @@ if name=="claude":
 elif name=="agy":
     if args==["login","--status"]:
         emit(s["login"],s.get("status",0))
+    if args[:1]==["--settings"]:
+        assert all(os.isatty(fd) for fd in (0,1)) and not os.listdir()
+        signal.signal(signal.SIGTERM,lambda *_: ((home/"closed").touch(),sys.exit()))
+        (home/"interface").write_text(str(os.getpid()))
+        line = json.loads(args[1])["statusLine"]
+        for status in s.get("plan",[]):
+            subprocess.run(["/bin/sh","-c",line["command"]],input=json.dumps(status),text=True,
+                           env=dict(os.environ,PATH="/usr/bin:/bin"))
+            print("x"*200000,flush=True)
+            time.sleep(20 if status is s["plan"][-1] else .1)
+        sys.exit()
     assert args==["usage","--json"]
     emit(quota())
 elif name=="curl":
@@ -438,6 +449,23 @@ class Usage(unittest.TestCase):
         unknown, = self.collect()
         self.assertFalse(unknown["user"] or unknown["key"])
         self.assertEqual(unknown["meters"][0]["left"],0)
+
+    def test_agy_plan(self):
+        starting = dict(email=EMAIL)
+        self.install("agy",dict(fixture("agy"),plan=[starting,dict(starting,plan_tier="Google AI Ultra")]))
+        a, = self.collect(agy="Pro")
+        self.assertEqual((a["plan"],a["note"]),("Ultra","CLI"))
+        self.assertEqual(len(a["meters"]),1)
+        self.assertTrue((self.home/"closed").exists())
+        self.assertEqual(self.collect()[0]["plan"],"Ultra")
+        self.assertEqual(sum("--settings" in call for call in self.calls("agy")),1)
+
+    def test_agy_plan_never_arrives(self):
+        self.install("agy",dict(fixture("agy"),plan=[dict(email=EMAIL)]))
+        a, = self.collect()
+        self.assertEqual((a["plan"],len(a["meters"])),("",1))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.home/"interface").read_text()),0)
 
     def test_codex(self):
         state = fixture("codex")

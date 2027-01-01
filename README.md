@@ -38,7 +38,7 @@ When you close the last tab with these actions, each live detached terminal open
 
 If closing the session could interrupt a file transfer or forwarded connection, the close dialog warns you. Rex can’t tell the plugin whether a transfer has finished. Cancel to keep a copy running. Undo Close won’t restart an interrupted copy.
 
-Requires Rex 1.0.1-preview.1 or later.
+Requires [Rex Server 1.1.0-preview.2](https://www.superlogical.com/rex/changelog) or later on the Mac that loads the plugin. One `osascript` process waits in the background so the dialog can open quickly.
 
 ### `quote_selection`
 
